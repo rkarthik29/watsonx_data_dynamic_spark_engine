@@ -11,7 +11,7 @@ apikey*.json
 # CBR experiment (not part of the demo; contains account/IP details)
 cbr_*
 
-# sidebar extension build inputs (the built jupyterlab-wxd/labextension is committed)
-jupyterlab-wxd/node_modules/
-jupyterlab-wxd/lib/
+# the JupyterLab sidebar lives in its own repo (rkarthik29/jupyterlab_wxd); don't commit a clone of it here
+jupyterlab-wxd/
+jupyterlab_wxd/
 *.tsbuildinfo

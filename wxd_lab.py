@@ -503,11 +503,12 @@ class LabSession:
         return self.root_dir
 
     def install_labextension(self) -> int:
-        """Copy the prebuilt "watsonx.data" sidebar (jupyterlab-wxd/labextension) to the lab's user
-        labextensions directory; JupyterLab loads it when it (re)starts. Returns the number of files."""
-        src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "jupyterlab-wxd", "labextension")
-        if not os.path.isdir(src):
-            self._note("sidebar extension not built (jupyterlab-wxd/labextension missing) – skipped")
+        """Copy the prebuilt "watsonx.data" sidebar (https://github.com/rkarthik29/jupyterlab_wxd) to the lab's
+        user labextensions directory; JupyterLab loads it when it (re)starts. Returns the number of files."""
+        src = labextension_source()
+        if not src:
+            self._note("watsonx.data sidebar not found (pip install git+https://github.com/rkarthik29/jupyterlab_wxd.git) "
+                       "– skipped")
             return 0
         dest = f"{self.home()}/.local/share/jupyter/labextensions/{LABEXTENSION_NAME}"
         self.run(f"rm -rf {dest}", timeout=30)
@@ -589,6 +590,20 @@ class LabSession:
                 self.ssh.close()
             except Exception:  # noqa: BLE001
                 pass
+
+
+def labextension_source() -> str | None:
+    """The prebuilt sidebar: from the jupyterlab-wxd package installed in this Python (pip install
+    git+https://github.com/rkarthik29/jupyterlab_wxd.git), or a clone of that repo next to this one."""
+    import sys
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    for path in (os.path.join(sys.prefix, "share", "jupyter", "labextensions", LABEXTENSION_NAME),
+                 os.path.join(os.path.dirname(here), "jupyterlab_wxd", "labextension"),
+                 os.path.join(here, "jupyterlab_wxd", "labextension")):
+        if os.path.isfile(os.path.join(path, "package.json")):
+            return path
+    return None
 
 
 def kernel_specs(catalogs) -> list[tuple[str, str, str]]:
