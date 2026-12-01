@@ -1,0 +1,135 @@
+# watsonx.data — Dynamic Spark Engine per User (Streamlit demo)
+
+A self-service app that lets each user, with **their own IBM Cloud API key**:
+
+1. List the watsonx.data **catalogs** they can access and pick which ones a job should use
+2. List the native **Spark engines** they can see, or **create a personal one**
+3. **Submit a Spark application** to the chosen engine, with the selected catalog(s) **injected into the job's Spark conf**
+4. Track and stop applications
+
+## Run
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+streamlit run app.py
+```
+
+Optional env vars to prefill the sidebar: `WXD_INSTANCE_CRN`, `WXD_BASE_URL`.
+
+## Layout
+
+```
+┌──────────────────────────────────────────────── [Connection ▾] ⚙️ ┐
+│ ┌ Catalogs ─┐   [ Spark ] [ SQL ]                                  │
+│ │ ☑ cat_a   │   Spark: engine ▾ (+ create new) → Submit job / Apps  │
+│ │ ☐ cat_b   │   SQL:   Presto | Spark query server → run SQL        │
+│ │           │   Notebook: Spark lab ▾ (+ create) → JupyterLab       │
+│ └───────────┘                                                       │
+└─────────────────────────────────────────────────────────────────────┘
+```
+
+- **Connection** (top right): pick a saved connection or choose *➕ Add new connection*
+  (name, API key, CRN, optional base URL; tested against IAM before saving). ⚙️ removes one.
+- **Catalogs** (left): the connection's catalogs as checkboxes. Checked catalogs are injected into
+  Spark jobs and are the SQL tab's catalog context.
+- **Spark**: pick an engine or *➕ Create new Spark engine* (capacity **on-demand** or **dedicated**, node
+  flavour, cores and memory – sent as `configuration.default_capacity`); pause/resume, delete. Catalogs are never
+  associated with the engine; submit jobs and track applications. Jobs are either **written in the PySpark editor** or point at
+  an **existing file**. Editor code is sent one of two ways:
+  - **Inline in the request** (default): the code is gzip+base64-encoded into the first job argument and
+    run by `runner.py`, a small fixed script uploaded **once** to a bucket the engines can read. Set its
+    path per connection, or click *Install runner.py* to upload it via the code bucket. No per-job upload;
+    the Applications view decodes and shows the code each job ran.
+  - **Upload to code bucket** (for very large scripts): the code is written to the code bucket as its own
+    file, using **HMAC keys** (IBM COS / AWS S3 / MinIO; keys also go in the job conf so Spark can read it)
+    or the user's **IBM Cloud API key (IAM)** for IBM COS.
+- **SQL**: choose **Presto** (runs over Presto's HTTPS protocol directly against the engine host) or
+  **Spark query server** (HiveServer2 over HTTP at
+  `/lakehouse/api/v3/spark_engines/<engine>/query_servers/<id>/connect/cliservice`, same as IBM's
+  dbt-watsonx-spark adapter). Query servers are listed automatically when the API allows it; otherwise
+  paste the ID or connection URI from the console. Username defaults to `ibmlhapikey_<your email>`;
+  the password is your API key.
+
+| Feature | API |
+|---|---|
+| Catalogs | `GET /v3/catalogs` (falls back to v2) |
+| Spark labs | `GET/POST/DELETE /v3/spark_engines/{id}/clusters[/{lab}]`, `/pause`, `/resume` |
+| Lab gateway | `wss://<host>/lakehouse/api/v3/spark_engines/{id}/clusters/{lab}/connect` |
+| Spark engines | `GET/POST/DELETE /v3/spark_engines`, `/catalogs`, `/pause`, `/resume` |
+| Spark jobs | `POST/GET/DELETE /v3/spark_engines/{id}/applications[/{app_id}]` |
+| Presto engines | `GET /v3/presto_engines`, `GET /v3/prestissimo_engines` |
+
+**Notebook** tab: pick or create a *Spark lab* (a long-running interactive Spark cluster on the engine)
+and click *Start JupyterLab*. The app (`wxd_lab.py`) does what IBM's watsonx.data VS Code extension does:
+it opens the lab's WebSocket gateway (Bearer token from `/v3/auth/authenticate` + `AuthInstanceId`),
+logs in over SSH as `spark` (password = your API key unless you enter another), starts JupyterLab
+inside the lab with a config that allows embedding, uploads `wxd_quickstart.ipynb` (SparkSession with
+the checked catalogs), forwards it to `localhost` and embeds it. This needs the browser to reach the app
+host on `localhost`, i.e. run the app on your own machine. If JupyterLab isn't in the lab image, the app
+tries `pip install --user jupyterlab` in the lab.
+
+The Spark v2 API is retired on current instances; Spark calls use v3 only.
+
+## How the catalog reaches the Spark job
+
+For each selected catalog the app adds the following to `application_details.conf` (Iceberg shown):
+
+```
+spark.wxd.catalog                     = <catalog>[,<catalog2>]   # job can read which catalog it's for
+spark.sql.catalog.<catalog>           = org.apache.iceberg.spark.SparkCatalog
+spark.sql.catalog.<catalog>.type      = hive
+spark.sql.catalog.<catalog>.uri       = thrift://<metastore>     # from the catalog's thrift_uri
+spark.hive.metastore.uris             = thrift://<metastore>
+spark.hive.metastore.client.auth.mode = PLAIN
+spark.hive.metastore.client.plain.username / password = ibmlhapikey / <user's API key>
+spark.hive.metastore.use.SSL + truststore settings
+spark.sql.extensions                  = IcebergSparkSessionExtensions
+```
+
+### No catalog association needed
+
+The app never associates catalogs with the engine (no change in watsonx.data). Everything the job
+needs travels in its Spark conf, and was verified on watsonx.data SaaS (eu-gb):
+
+- **Metastore over HTTPS.** SaaS catalogs report `thrift_uri = https://<region>.lakehouse.cloud.ibm.com/api/v1/metadata/thrift?instanceId=…&catalog=…`.
+  The app switches the engine's Hive client to HTTP transport for it
+  (`spark.hadoop.metastore.client.thrift.transport.mode=http` and
+  `…thrift.http.path=api/v1/metadata/thrift?…`, also set per catalog as `spark.sql.catalog.<cat>.hadoop.*`).
+  Without this the job fails with `TSaslNegotiationException: Invalid status 72`.
+- **Bucket access through watsonx.data (DAS).** For each checked catalog's bucket (and the bucket holding
+  `runner.py`) the app adds `spark.hadoop.fs.s3a.bucket.<b>.aws.credentials.provider = com.ibm.iae.s3.credentialprovider.WatsonxCredentialsProvider`
+  with the `WatsonxAWSV4Signer`, plus `spark.hadoop.wxd.cas.endpoint = https://<host>/cas/v1/signature` and
+  `spark.hadoop.wxd.apikey = Basic base64(ibmlhapikey_<email>:<apikey>)`. watsonx.data checks the user's access
+  and signs each S3 request. Without it the engine fails with `No AWS Credentials provided`.
+  Toggle: *Bucket access through watsonx.data* under **Catalog / metastore settings**.
+- **Unique names.** watsonx.data rejects a repeated application name, so a timestamp is appended on submit.
+
+The catalog names are also passed as application arguments. `sample_job.py` shows a job
+that reads `spark.wxd.catalog` and lists the schemas and tables in each catalog. Upload it to a bucket the engine
+can read and set **Application file** to e.g. `s3a://<bucket>/jobs/sample_job.py`.
+
+Under **Catalog / metastore settings** you can:
+- turn off passing the API key in the conf (relying on the catalog being *associated* with the engine instead),
+- change the metastore username (some SaaS setups need `ibmlhapikey_<email>`),
+- override the thrift URI if the catalog response doesn't include one.
+
+## Security notes
+
+- Connections (including API keys) are saved in each user's own browser `localStorage`, never on the
+  server. Anyone with access to that browser profile can read them; remove a connection via ⚙️.
+- The app deliberately uses no `st.cache_*`, because those caches are shared across all users of a server.
+- The UI masks secrets, but when **Pass metastore credentials** is on, the key is sent in the application
+  conf and stored with the application in watsonx.data. For production, use engine catalog association
+  or a per-user service ID key with limited scope.
+- Serve the app over HTTPS when sharing it with others.
+
+## Files
+
+- `app.py` — Streamlit UI
+- `wxd_client.py` — small watsonx.data REST client plus a Spark conf builder for catalogs
+- `wxd_sql.py` — SQL execution via Presto or a Spark query server
+- `wxd_storage.py` — inline code encoding, plus uploads to the code bucket (HMAC or IAM)
+- `wxd_lab.py` — Spark lab gateway (WebSocket⇄SSH), JupyterLab launch, port forward
+- `runner.py` — upload once; runs editor code passed inline in the job request
+- `sample_job.py` — example PySpark job that uses the injected catalog

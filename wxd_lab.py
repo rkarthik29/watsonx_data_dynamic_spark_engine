@@ -1,0 +1,473 @@
+"""Embedded JupyterLab on a watsonx.data Spark lab, via the lab's WebSocket gateway.
+
+How it fits together (same transport IBM's watsonx.data VS Code extension uses):
+
+  browser ──http──▶ 127.0.0.1:<fwd>  ──SSH direct-tcpip──▶ lab:8888 (JupyterLab)
+                                       │
+                    127.0.0.1:<gw> ◀───┘ SSH (user "spark")
+                         │
+                         └─WebSocket─▶ wss://<host>/lakehouse/api/v3/spark_engines/<eng>/clusters/<lab>/connect
+                                       (Authorization: Bearer <watsonx.data token>, AuthInstanceId: <CRN>)
+
+The embedded page works when the browser can reach this app's host on localhost
+(i.e. the app runs on the user's machine).
+"""
+from __future__ import annotations
+
+import base64
+import json
+import logging
+import secrets
+import select
+import shlex
+import socket
+import ssl
+import threading
+import time
+from typing import Callable
+
+log = logging.getLogger("wxd_lab")
+
+REMOTE_JUPYTER_PORT = 8888
+SESSIONS: dict = {}  # session key -> LabSession, survives Streamlit reruns/refreshes
+CONFIG_PATH = "~/.jupyter/wxd_embed_config.py"
+LOG_PATH = "~/.wxd_jupyter.log"
+
+
+# ===================================================== WebSocket ⇄ TCP gateway
+class WsTcpGateway:
+    """Local TCP listener; every connection is relayed over a fresh WebSocket."""
+
+    def __init__(self, ws_url: str, headers_fn: Callable[[], dict], verify_ssl: bool = True):
+        self.ws_url, self.headers_fn, self.verify_ssl = ws_url, headers_fn, verify_ssl
+        self.last_error: str | None = None
+        self._srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._srv.bind(("127.0.0.1", 0))
+        self._srv.listen(8)
+        self.port = self._srv.getsockname()[1]
+        self._closed = False
+        threading.Thread(target=self._accept_loop, daemon=True, name=f"wxd-gw-{self.port}").start()
+
+    def _accept_loop(self):
+        while not self._closed:
+            try:
+                conn, _ = self._srv.accept()
+            except OSError:
+                break
+            threading.Thread(target=self._relay, args=(conn,), daemon=True).start()
+
+    def _relay(self, conn: socket.socket):
+        import websocket  # websocket-client
+
+        try:
+            headers = [f"{k}: {v}" for k, v in self.headers_fn().items()]
+            sslopt = {} if self.verify_ssl else {"cert_reqs": ssl.CERT_NONE}
+            ws = websocket.create_connection(self.ws_url, header=headers, sslopt=sslopt,
+                                             enable_multithread=True, timeout=30)
+            ws.settimeout(None)
+        except Exception as e:  # noqa: BLE001
+            self.last_error = f"WebSocket connect failed: {e}"
+            log.warning(self.last_error)
+            conn.close()
+            return
+
+        def ws_to_tcp():
+            try:
+                while True:
+                    op, data = ws.recv_data(control_frame=True)
+                    if op == websocket.ABNF.OPCODE_CLOSE:
+                        break
+                    if op in (websocket.ABNF.OPCODE_BINARY, websocket.ABNF.OPCODE_TEXT, websocket.ABNF.OPCODE_CONT) and data:
+                        conn.sendall(data)
+            except Exception:  # noqa: BLE001
+                pass
+            finally:
+                _close(conn)
+
+        threading.Thread(target=ws_to_tcp, daemon=True).start()
+        try:
+            while True:
+                data = conn.recv(65536)
+                if not data:
+                    break
+                ws.send_binary(data)
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            try:
+                ws.close()
+            except Exception:  # noqa: BLE001
+                pass
+            _close(conn)
+
+    def close(self):
+        self._closed = True
+        _close(self._srv)
+
+
+# ============================================= SSH local port forward (-L)
+class SshForward:
+    """127.0.0.1:<port> → (via SSH transport) → remote_host:remote_port."""
+
+    def __init__(self, transport, remote_port: int, remote_host: str = "127.0.0.1"):
+        self.transport, self.remote = transport, (remote_host, remote_port)
+        self._srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._srv.bind(("127.0.0.1", 0))
+        self._srv.listen(32)
+        self.port = self._srv.getsockname()[1]
+        self._closed = False
+        threading.Thread(target=self._accept_loop, daemon=True, name=f"wxd-fwd-{self.port}").start()
+
+    def _accept_loop(self):
+        while not self._closed:
+            try:
+                conn, peer = self._srv.accept()
+            except OSError:
+                break
+            threading.Thread(target=self._pump, args=(conn, peer), daemon=True).start()
+
+    def _pump(self, conn, peer):
+        try:
+            chan = self.transport.open_channel("direct-tcpip", self.remote, peer)
+        except Exception as e:  # noqa: BLE001
+            log.warning("port forward failed: %s", e)
+            _close(conn)
+            return
+        try:
+            while True:
+                r, _, _ = select.select([conn, chan], [], [], 60)
+                if conn in r:
+                    data = conn.recv(65536)
+                    if not data:
+                        break
+                    chan.sendall(data)
+                if chan in r:
+                    data = chan.recv(65536)
+                    if not data:
+                        break
+                    conn.sendall(data)
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            chan.close()
+            _close(conn)
+
+    def close(self):
+        self._closed = True
+        _close(self._srv)
+
+
+# ================================================================ lab session
+class LabSession:
+    """Gateway + SSH + JupyterLab for one Spark lab."""
+
+    def __init__(self, ws_url: str, headers_fn: Callable[[], dict], password: str):
+        self.ws_url, self.headers_fn, self.password = ws_url, headers_fn, password
+        self.gateway: WsTcpGateway | None = None
+        self.ssh = None
+        self.forward: SshForward | None = None
+        self.token = secrets.token_urlsafe(24)
+        self.root_dir: str | None = None
+        self.url: str | None = None
+
+    # ---------------------------------------------------------- connect
+    def open_gateway(self) -> int:
+        self.gateway = WsTcpGateway(self.ws_url, self.headers_fn)
+        return self.gateway.port
+
+    def ssh_login(self, user: str = "spark", timeout: int = 90,
+                  candidates: list[tuple[str, str]] | None = None):
+        """Log in to the lab's sshd through the gateway.
+
+        Mirrors VS Code Remote-SSH as configured by IBM's extension
+        (PreferredAuthentications keyboard-interactive,password): asks the server which
+        methods it allows, tries keyboard-interactive then password, for each credential
+        candidate. Every step is recorded in self.auth_log for diagnostics.
+        """
+        import paramiko
+
+        candidates = candidates or [("password", self.password)]
+        self.auth_log = []
+        for label, secret in candidates:
+            transport = paramiko.Transport(("127.0.0.1", self.gateway.port))
+            transport.banner_timeout = transport.auth_timeout = timeout
+            try:
+                transport.start_client(timeout=timeout)
+                self.auth_log.append(f"SSH server: {transport.remote_version}")
+                allowed = None
+                try:
+                    transport.auth_none(user)
+                except paramiko.BadAuthenticationType as e:
+                    allowed = list(e.allowed_types)
+                except paramiko.SSHException as e:
+                    self.auth_log.append(f"probe (none) → {e}")
+                if transport.is_authenticated():
+                    self.auth_log.append("server accepted login without a password")
+                else:
+                    self.auth_log.append(f"server allows: {allowed or 'unknown'}")
+                    for method in ("keyboard-interactive", "password"):
+                        if allowed and method not in allowed:
+                            continue
+                        try:
+                            if method == "keyboard-interactive":
+                                def handler(title, instructions, prompts, _s=secret):
+                                    self.auth_log.append(
+                                        f"prompt: title={title!r} instructions={instructions!r} "
+                                        f"fields={[p for p, _ in prompts]}")
+                                    return [_s] * len(prompts)
+                                transport.auth_interactive(user, handler)
+                            else:
+                                transport.auth_password(user, secret)
+                        except Exception as e:  # noqa: BLE001
+                            self.auth_log.append(f"{method} with {label} → {type(e).__name__}: {e}")
+                            if not transport.is_active():
+                                break
+                            continue
+                        if transport.is_authenticated():
+                            self.auth_log.append(f"{method} with {label} → OK")
+                            break
+                if transport.is_authenticated():
+                    transport.set_keepalive(30)
+                    client = paramiko.SSHClient()
+                    client._transport = transport  # reuse the authenticated transport for exec/sftp
+                    self.ssh = client
+                    return
+            except Exception as e:  # noqa: BLE001
+                self.auth_log.append(f"{label}: {type(e).__name__}: {e}")
+            transport.close()
+        raise RuntimeError("SSH authentication to the lab failed – see the login steps in Diagnostics.")
+
+    # ------------------------------------------------- remote commands
+    # The lab's sshd (a Go server) may not accept every channel request type, so try,
+    # in order: exec "bash -lc <cmd>", exec "bash" with the script on stdin (what VS Code
+    # Remote-SSH does), and finally an interactive shell read up to an exit marker.
+    # The first style that works is remembered.
+    EXEC_MODES = ("exec", "exec_stdin", "shell")
+
+    progress: Callable[[str], None] | None = None  # UI hook: receives one line per remote command
+
+    def _note(self, line: str):
+        log.info(line)
+        if self.progress:
+            try:
+                self.progress(line)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def detect_exec_mode(self, timeout: int = 15) -> str:
+        """Pick the command style the lab accepts, using a quick echo per style."""
+        import paramiko
+
+        self.exec_log, self.exec_mode = getattr(self, "exec_log", []), None
+        for mode in self.EXEC_MODES:
+            t0 = time.time()
+            try:
+                rc, out = getattr(self, f"_run_{mode}")("echo __wxd_ok__", timeout)
+                ok = "__wxd_ok__" in out
+                self.exec_log.append(f"{mode}: rc={rc} {'OK' if ok else 'no output'} ({time.time() - t0:.1f}s)")
+                if ok:
+                    self.exec_mode = mode
+                    self._note(f"remote commands via '{mode}'")
+                    return mode
+            except (paramiko.SSHException, EOFError, OSError) as e:
+                self.exec_log.append(f"{mode}: {type(e).__name__}: {e} ({time.time() - t0:.1f}s)")
+        raise RuntimeError("The lab refused to run commands over SSH: " + "; ".join(self.exec_log[-3:]))
+
+    def run(self, cmd: str, timeout: int = 120) -> tuple[int, str]:
+        if not getattr(self, "exec_mode", None):
+            self.detect_exec_mode()
+        t0 = time.time()
+        rc, out = getattr(self, f"_run_{self.exec_mode}")(cmd, timeout)
+        short = cmd if len(cmd) < 90 else cmd[:87] + "…"
+        self._note(f"$ {short}  → rc={rc} in {time.time() - t0:.1f}s")
+        return rc, out
+
+    def _open(self, timeout):
+        chan = self.ssh.get_transport().open_session(timeout=30)
+        chan.settimeout(timeout)
+        return chan
+
+    @staticmethod
+    def _script(cmd: str, marker: str) -> str:
+        # the marker line carries the exit code, so we never depend on the server closing the channel
+        return f"echo {marker}S\n{cmd}\necho {marker}$?\n"
+
+    @staticmethod
+    def _read_until(chan, marker: str, timeout: int) -> tuple[int, str]:
+        """Read until '<marker><exit code>' appears (ignores an echoed 'echo <marker>$?' line)."""
+        import re
+
+        pat = re.compile(re.escape(marker).encode() + rb"(\d+)\r?\n")
+        # start marker printed by the shell (at line start) – an echoed "echo <marker>S" never matches
+        start = re.compile(rb"(?:^|\n)" + re.escape(marker).encode() + rb"S\r?\n")
+
+        def body(upto: int) -> str:
+            sm = start.search(buf, 0, upto + 1)
+            return buf[sm.end() if sm else 0:upto].decode("utf-8", "replace")
+
+        buf, deadline = b"", time.time() + timeout
+        while time.time() < deadline:
+            if chan.recv_ready():
+                buf += chan.recv(65536)
+            elif chan.recv_stderr_ready():
+                buf += chan.recv_stderr(65536)
+            elif chan.closed or chan.eof_received:
+                break
+            else:
+                time.sleep(0.05)
+            m = pat.search(buf)
+            if m:
+                return int(m.group(1)), body(m.start())
+        m = pat.search(buf)
+        if m:
+            return int(m.group(1)), body(m.start())
+        raise EOFError(f"no completion marker within {timeout}s (got {len(buf)} bytes)")
+
+    def _run_exec(self, cmd, timeout):
+        marker = f"__WXD_RC_{secrets.token_hex(4)}__"
+        chan = self._open(timeout)
+        try:
+            chan.exec_command(f"bash -lc {shlex.quote(self._script(cmd, marker))}")
+            return self._read_until(chan, marker, timeout)
+        finally:
+            chan.close()
+
+    def _run_exec_stdin(self, cmd, timeout):
+        marker = f"__WXD_RC_{secrets.token_hex(4)}__"
+        chan = self._open(timeout)
+        try:
+            chan.exec_command("bash")
+            chan.sendall((self._script(cmd, marker) + "exit\n").encode())
+            return self._read_until(chan, marker, timeout)
+        finally:
+            chan.close()
+
+    def _run_shell(self, cmd, timeout):
+        marker = f"__WXD_RC_{secrets.token_hex(4)}__"
+        chan = self._open(timeout)
+        try:
+            chan.invoke_shell()
+            chan.sendall((self._script(cmd, marker) + "exit\n").encode())
+            return self._read_until(chan, marker, timeout)
+        finally:
+            chan.close()
+
+    def write_file(self, path: str, content: str):
+        """Write a remote file via the shell (no SFTP needed). `path` may use $HOME."""
+        b64 = base64.b64encode(content.encode()).decode()
+        rc, out = self.run(
+            f'mkdir -p "$(dirname "{path}")" && printf %s {b64} | base64 -d > "{path}"', timeout=60)
+        if rc != 0:
+            raise RuntimeError(f"Could not write {path} in the lab: {out[-500:]}")
+
+    # ---------------------------------------------------------- jupyter
+    def ensure_jupyter(self, install_timeout: int = 900) -> str:
+        """Return a command prefix that launches JupyterLab, installing it if needed."""
+        for probe in ("jupyter lab --version", "python3 -m jupyterlab --version",
+                      "~/.local/bin/jupyter lab --version"):
+            rc, _ = self.run(probe, timeout=25)
+            if rc == 0:
+                return probe.rsplit(" --version", 1)[0]
+        self._note("JupyterLab not found in the lab – installing with pip (can take a few minutes)…")
+        rc, out = self.run("python3 -m pip install --user --quiet jupyterlab < /dev/null", timeout=install_timeout)
+        if rc != 0:
+            raise RuntimeError(f"JupyterLab is not installed in the lab and pip install failed:\n{out[-2000:]}")
+        return "python3 -m jupyterlab"
+
+    def start_jupyter(self, launcher: str, frame_origins: str = "http://localhost:* http://127.0.0.1:*"):
+        rc, home = self.run("echo $HOME", timeout=30)
+        home = next((x.strip() for x in reversed(home.splitlines()) if x.strip().startswith("/")), "/home/spark")
+        rc, _ = self.run("test -d /home/spark/shared && test -w /home/spark/shared", timeout=30)
+        self.root_dir = "/home/spark/shared" if rc == 0 else home
+
+        config = (
+            f"c.ServerApp.ip = '127.0.0.1'\n"
+            f"c.ServerApp.port = {REMOTE_JUPYTER_PORT}\n"
+            f"c.ServerApp.port_retries = 0\n"
+            f"c.ServerApp.open_browser = False\n"
+            f"c.IdentityProvider.token = {self.token!r}\n"
+            f"c.ServerApp.token = {self.token!r}\n"
+            f"c.ServerApp.allow_origin = '*'\n"
+            f"c.ServerApp.root_dir = {self.root_dir!r}\n"
+            "c.ServerApp.tornado_settings = {'headers': {'Content-Security-Policy': "
+            f"\"frame-ancestors 'self' {frame_origins}\"}}}}\n"
+        )
+        self.write_file(CONFIG_PATH.replace("~", "$HOME"), config)
+
+        self.run("pkill -f wxd_embed_config || true", timeout=30)
+        self.run(f"nohup {launcher} --config={CONFIG_PATH} > {LOG_PATH} 2>&1 < /dev/null & disown; echo started",
+                 timeout=20)
+        deadline = time.time() + 90
+        while time.time() < deadline:
+            rc, _ = self.run(
+                f"python3 -c \"import socket;socket.create_connection(('127.0.0.1',{REMOTE_JUPYTER_PORT}),2)\"",
+                timeout=15)
+            if rc == 0:
+                return
+            time.sleep(3)
+        _, tail = self.run(f"tail -n 40 {LOG_PATH}", timeout=30)
+        raise RuntimeError(f"JupyterLab did not start in time. Log:\n{tail}")
+
+    def write_notebook(self, name: str, notebook: dict):
+        self.write_file(f"{self.root_dir}/{name}", json.dumps(notebook, indent=1))
+
+    def start_forward(self) -> str:
+        self.forward = SshForward(self.ssh.get_transport(), REMOTE_JUPYTER_PORT)
+        self.url = f"http://localhost:{self.forward.port}/lab?token={self.token}"
+        return self.url
+
+    # ---------------------------------------------------------- teardown
+    def alive(self) -> bool:
+        t = self.ssh.get_transport() if self.ssh else None
+        return bool(t and t.is_active())
+
+    def close(self, stop_jupyter: bool = True):
+        if stop_jupyter and self.alive():
+            try:
+                self.run("pkill -f wxd_embed_config || true", timeout=15)
+            except Exception:  # noqa: BLE001
+                pass
+        for obj in (self.forward, self.gateway):
+            if obj:
+                obj.close()
+        if self.ssh:
+            try:
+                self.ssh.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+# =========================================================== starter notebook
+def quickstart_notebook(spark_conf: dict[str, str], catalogs: list[str]) -> dict:
+    conf_lines = "".join(f"    .config({k!r}, {v!r})\n" for k, v in sorted(spark_conf.items()))
+    first = catalogs[0] if catalogs else "<catalog>"
+    cells = [
+        ("markdown", "# watsonx.data Spark lab\nThis notebook runs on your Spark lab. The SparkSession below "
+                     f"is pre-configured with the catalogs you checked in the app: **{', '.join(catalogs) or 'none'}**."),
+        ("code", "import os, sys, glob\n"
+                 "try:\n    import pyspark  # noqa: F401\n"
+                 "except ImportError:  # make the lab's Spark install importable\n"
+                 "    home = os.environ.get('SPARK_HOME', '/opt/ibm/spark')\n"
+                 "    sys.path[:0] = [f'{home}/python', *glob.glob(f'{home}/python/lib/py4j-*.zip')]\n"
+                 "from pyspark.sql import SparkSession\n\n"
+                 "spark = (\n    SparkSession.builder.appName('wxd-notebook')\n" + conf_lines + "    .getOrCreate()\n)\nspark"),
+        ("code", f"spark.sql('SHOW NAMESPACES IN {first}').show(truncate=False)"),
+    ]
+    return {
+        "nbformat": 4, "nbformat_minor": 5,
+        "metadata": {"kernelspec": {"name": "python3", "display_name": "Python 3", "language": "python"}},
+        "cells": [
+            {"cell_type": t, "metadata": {}, "source": src,
+             **({"outputs": [], "execution_count": None} if t == "code" else {})}
+            for t, src in cells
+        ],
+    }
+
+
+def _close(sock):
+    try:
+        sock.close()
+    except Exception:  # noqa: BLE001
+        pass

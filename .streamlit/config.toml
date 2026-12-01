@@ -1,0 +1,4 @@
+[theme]
+# Larger text across the app (Streamlit default is 16px).
+baseFontSize = 18
+codeFontSize = "15px"

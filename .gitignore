@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store
+echo */
+# credentials
+apikey*.json
+*.env
+.streamlit/secrets.toml
+# CBR experiment (not part of the demo; contains account/IP details)
+cbr_*
