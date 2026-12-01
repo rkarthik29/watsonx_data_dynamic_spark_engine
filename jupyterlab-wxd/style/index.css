@@ -16,3 +16,17 @@
 .wxd-panel .wxd-warn { color: var(--jp-warn-color1); }
 .wxd-panel .wxd-err { color: var(--jp-error-color1); white-space: pre-wrap; }
 .wxd-panel code { font-family: var(--jp-code-font-family); }
+.wxd-panel h3 { font-size: var(--jp-ui-font-size1); margin: 16px 0 2px; padding-top: 10px; border-top: 1px solid var(--jp-border-color2); }
+.wxd-panel .wxd-field { display: flex; flex-direction: column; align-items: stretch; gap: 2px; margin: 6px 0;
+  color: var(--jp-ui-font-color2); cursor: default; }
+.wxd-panel .wxd-field input, .wxd-panel .wxd-field select, .wxd-panel .wxd-inline select { width: 100%; box-sizing: border-box;
+  padding: 4px; margin: 0; border: 1px solid var(--jp-border-color1); background: var(--jp-layout-color0);
+  color: var(--jp-ui-font-color1); font-size: var(--jp-ui-font-size1); }
+.wxd-panel .wxd-inline { display: flex; gap: 4px; }
+.wxd-panel .wxd-inline button { flex: none; }
+.wxd-panel details { margin: 4px 0 8px; color: var(--jp-ui-font-color2); }
+.wxd-panel .wxd-who { display: flex; align-items: center; gap: 4px; margin-bottom: 8px; word-break: break-all; }
+.wxd-panel button.wxd-link { margin-left: auto; border: none; background: none; color: var(--jp-content-link-color);
+  padding: 0 2px; flex: none; }
+.wxd-panel .wxd-box { border: 1px solid var(--jp-border-color2); border-radius: 3px; padding: 6px 8px; margin: 6px 0 8px; }
+.wxd-panel .wxd-box .wxd-sub { margin-bottom: 0; }

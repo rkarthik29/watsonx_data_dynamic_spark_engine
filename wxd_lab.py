@@ -456,6 +456,22 @@ class LabSession:
         startup file that imports it as `wxd`, and kernelspecs – one where you pick catalogs, one per
         catalog and one for all catalogs, where `spark` is ready (it starts on first use).
         Returns the kernel's python."""
+        python = self.install_helpers()
+        home = self.home()
+        kdir = f"{home}/.local/share/jupyter/kernels"
+        self.run(f"rm -rf {kdir}/{KERNEL_NAME}-*", timeout=30)  # catalogs may have changed
+        for name, title, connect in kernel_specs(catalogs):
+            env = {"IPYTHONDIR": f"{home}/.wxd/ipython"}
+            if connect:
+                env["WXD_CONNECT"] = connect
+            spec = {"argv": [python, "-m", "ipykernel_launcher", "-f", "{connection_file}"],
+                    "display_name": title, "language": "python", "env": env, "metadata": {"debugger": True}}
+            self.write_file(f"{kdir}/{name}/kernel.json", json.dumps(spec, indent=1))
+        return python
+
+    def install_helpers(self) -> str:
+        """Make sure the lab has ipykernel (+ ipywidgets) and the `wxd` helper in ~/.wxd, loaded by
+        IPython kernels started with IPYTHONDIR=~/.wxd/ipython. Returns the python that has ipykernel."""
         rc, out = self.run('python3 -c "import ipykernel, sys; print(sys.executable)"', timeout=30)
         if rc != 0:
             self._note("ipykernel not found – installing with pip…")
@@ -477,16 +493,14 @@ class LabSession:
                         "import os, sys\nsys.path.insert(0, os.path.expanduser('~/.wxd'))\n"
                         "import wxd_kernel as wxd  # noqa: E402\n"
                         "wxd.autostart()\n")
-        kdir = f"{home}/.local/share/jupyter/kernels"
-        self.run(f"rm -rf {kdir}/{KERNEL_NAME}-*", timeout=30)  # catalogs may have changed
-        for name, title, connect in kernel_specs(catalogs):
-            env = {"IPYTHONDIR": f"{home}/.wxd/ipython"}
-            if connect:
-                env["WXD_CONNECT"] = connect
-            spec = {"argv": [python, "-m", "ipykernel_launcher", "-f", "{connection_file}"],
-                    "display_name": title, "language": "python", "env": env, "metadata": {"debugger": True}}
-            self.write_file(f"{kdir}/{name}/kernel.json", json.dumps(spec, indent=1))
         return python
+
+    def root(self) -> str:
+        """Where notebooks and kernels work in the lab (the shared folder when there is one)."""
+        if not self.root_dir:
+            rc, _ = self.run("test -d /home/spark/shared && test -w /home/spark/shared", timeout=30)
+            self.root_dir = "/home/spark/shared" if rc == 0 else self.home()
+        return self.root_dir
 
     def install_labextension(self) -> int:
         """Copy the prebuilt "watsonx.data" sidebar (jupyterlab-wxd/labextension) to the lab's user
@@ -517,10 +531,7 @@ class LabSession:
                       env: dict[str, str] | None = None, secret_env: tuple[str, ...] = ()):
         """Start JupyterLab. `env` is exported to it (and so to its kernels) – never written to disk;
         values of the `secret_env` names are masked in progress notes."""
-        home = self.home()
-        rc, _ = self.run("test -d /home/spark/shared && test -w /home/spark/shared", timeout=30)
-        self.root_dir = "/home/spark/shared" if rc == 0 else home
-
+        self.root()
         config = (
             f"c.ServerApp.ip = '127.0.0.1'\n"
             f"c.ServerApp.port = {REMOTE_JUPYTER_PORT}\n"
