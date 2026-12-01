@@ -242,9 +242,11 @@ class LabSession:
     # ------------------------------------------------- remote commands
     # The lab's sshd (a Go server) may not accept every channel request type, so try,
     # in order: exec "bash -lc <cmd>", exec "bash" with the script on stdin (what VS Code
-    # Remote-SSH does), and finally an interactive shell read up to an exit marker.
+    # Remote-SSH does), an interactive shell, a shell with a pseudo-terminal, and finally
+    # exec sent without asking for a reply (for servers that never answer requests).
     # The first style that works is remembered.
-    EXEC_MODES = ("exec", "exec_stdin", "shell")
+    EXEC_MODES = ("exec", "exec_stdin", "shell", "pty_shell", "exec_noreply")
+    REQUEST_TIMEOUT = 20  # seconds to wait for the lab to answer an exec/shell/pty request
 
     progress: Callable[[str], None] | None = None  # UI hook: receives one line per remote command
 
@@ -263,6 +265,7 @@ class LabSession:
         self.exec_log, self.exec_mode = getattr(self, "exec_log", []), None
         for mode in self.EXEC_MODES:
             t0 = time.time()
+            self._note(f"trying remote commands via '{mode}'…")
             try:
                 rc, out = getattr(self, f"_run_{mode}")("echo __wxd_ok__", timeout)
                 ok = "__wxd_ok__" in out
@@ -288,6 +291,33 @@ class LabSession:
         chan = self.ssh.get_transport().open_session(timeout=30)
         chan.settimeout(timeout)
         return chan
+
+    def _request(self, chan, what: str, fn: Callable[[], None]):
+        """Send a channel request (exec/shell/pty) with a time limit.
+
+        paramiko waits for the server's answer with no timeout, so a lab sshd that never
+        answers would hang the app forever. Run the request in a thread and give up after
+        REQUEST_TIMEOUT, waking paramiko's wait so the thread ends too."""
+        err: list[BaseException] = []
+
+        def go():
+            try:
+                fn()
+            except BaseException as e:  # noqa: BLE001
+                err.append(e)
+
+        t = threading.Thread(target=go, daemon=True, name=f"wxd-req-{what}")
+        t.start()
+        t.join(self.REQUEST_TIMEOUT)
+        if t.is_alive():
+            chan.event.set()  # unblocks paramiko's untimed wait (it then raises "Channel closed")
+            try:
+                chan.close()
+            except Exception:  # noqa: BLE001
+                pass
+            raise EOFError(f"the lab did not answer the '{what}' request within {self.REQUEST_TIMEOUT}s")
+        if err:
+            raise err[0]
 
     @staticmethod
     def _script(cmd: str, marker: str) -> str:
@@ -329,7 +359,7 @@ class LabSession:
         marker = f"__WXD_RC_{secrets.token_hex(4)}__"
         chan = self._open(timeout)
         try:
-            chan.exec_command(f"bash -lc {shlex.quote(self._script(cmd, marker))}")
+            self._request(chan, "exec", lambda: chan.exec_command(f"bash -lc {shlex.quote(self._script(cmd, marker))}"))
             return self._read_until(chan, marker, timeout)
         finally:
             chan.close()
@@ -338,7 +368,7 @@ class LabSession:
         marker = f"__WXD_RC_{secrets.token_hex(4)}__"
         chan = self._open(timeout)
         try:
-            chan.exec_command("bash")
+            self._request(chan, "exec", lambda: chan.exec_command("bash"))
             chan.sendall((self._script(cmd, marker) + "exit\n").encode())
             return self._read_until(chan, marker, timeout)
         finally:
@@ -348,8 +378,38 @@ class LabSession:
         marker = f"__WXD_RC_{secrets.token_hex(4)}__"
         chan = self._open(timeout)
         try:
-            chan.invoke_shell()
+            self._request(chan, "shell", chan.invoke_shell)
             chan.sendall((self._script(cmd, marker) + "exit\n").encode())
+            return self._read_until(chan, marker, timeout)
+        finally:
+            chan.close()
+
+    def _run_pty_shell(self, cmd, timeout):
+        marker = f"__WXD_RC_{secrets.token_hex(4)}__"
+        chan = self._open(timeout)
+        try:
+            self._request(chan, "pty-req", lambda: chan.get_pty(term="dumb", width=500))
+            self._request(chan, "shell", chan.invoke_shell)
+            chan.sendall((self._script(cmd, marker) + "exit\n").encode())
+            return self._read_until(chan, marker, timeout)
+        finally:
+            chan.close()
+
+    def _run_exec_noreply(self, cmd, timeout):
+        """exec without want_reply: for servers that run the command but never answer the request."""
+        from paramiko.common import cMSG_CHANNEL_REQUEST
+        from paramiko.message import Message
+
+        marker = f"__WXD_RC_{secrets.token_hex(4)}__"
+        chan = self._open(timeout)
+        try:
+            m = Message()
+            m.add_byte(cMSG_CHANNEL_REQUEST)
+            m.add_int(chan.remote_chanid)
+            m.add_string("exec")
+            m.add_boolean(False)  # want_reply
+            m.add_string(f"bash -lc {shlex.quote(self._script(cmd, marker))}")
+            chan.transport._send_user_message(m)
             return self._read_until(chan, marker, timeout)
         finally:
             chan.close()
