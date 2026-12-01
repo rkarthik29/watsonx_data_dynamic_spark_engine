@@ -20,9 +20,18 @@ jupyter lab
    - **Capacity** next to the engine: see its capacities, change the on-demand limit or add dedicated capacity.
    - Both need the matching permissions on the instance; without them watsonx.data's 401/403 is shown in the
      sidebar. Creating anything asks for a confirmation tick first.
-4. **Launch Spark for this notebook** – the notebook switches to the *watsonx.data Spark (lab)* kernel.
-   `spark` is ready for those catalogs and starts on first use; `wxd.catalogs()`, `wxd.connect(...)` work as
-   in the lab. The sidebar's *Notebook* section adds catalogs later.
+4. **Launch Spark for this notebook** – the notebook switches to that lab's kernel. `spark` is ready for the
+   ticked catalogs (none ticked = all) and starts on first use; `wxd.catalogs()`, `wxd.connect(...)` work as in
+   the lab. The sidebar's *Notebook* section adds catalogs later.
+
+**Kernels per lab.** While connected, every running lab is also in the kernel list (launcher, *Kernel ▸ Change
+Kernel*) as **watsonx.data Spark · &lt;lab&gt; (&lt;engine&gt;)** – just pick it. The list follows the labs (checked
+every 30 s): labs that start appear, labs that stop disappear.
+
+**One Spark session per lab.** A lab pins the Spark driver's ports (`spark.driver.port 6067`), so only one
+notebook in a lab can have a running SparkSession; a second driver would get other ports its executors can't
+reach. Several notebooks can be open on a lab, but the second one to use `spark` gets a clear error – shut down
+the first notebook's kernel, or use another lab.
 
 ## How it works
 
@@ -38,8 +47,14 @@ JupyterLab (browser) ──/wxd/api──▶ Jupyter server extension ──REST
   the Jupyter server's memory; launching Spark puts the lab and credentials in the server's environment,
   which the lab kernels inherit. Nothing is written to disk locally. In the lab the key is only in the
   kernel's environment.
-- The kernel process starts `ipykernel` in the lab with the notebook's connection key and relays its five
-  ports over SSH. A watcher in the lab stops that kernel and its Spark driver if the connection goes away.
+- **One connection per lab.** watsonx.data's lab gateway keeps only the newest connection to a lab alive (an
+  older one stops carrying data about 30 s after another opens). So the Jupyter server holds one connection per
+  lab (`hub.py`) and every kernel on that lab goes through it; it reconnects if the connection drops (kernels
+  keep running in the lab, a request in flight at that moment can be lost). Don't open the same lab from the
+  Streamlit app's embedded JupyterLab, or a second JupyterLab, at the same time – they take the connection over.
+- A kernel process asks the hub (over a private unix socket) to start `ipykernel` in the lab with the notebook's
+  connection key; the hub forwards its five ports. When the kernel process exits or is killed, the hub stops
+  that kernel and its Spark driver; a heartbeat watchdog in the lab does the same if the Jupyter server goes away.
 - Catalog access uses the Spark conf only (metastore over HTTPS + bucket access signed by watsonx.data) –
   nothing is associated with the engine.
 - Code runs in the lab: paths like `open("data.csv")` refer to the lab's files (`/home/spark/shared`).

@@ -18,11 +18,12 @@ import { LabIcon } from '@jupyterlab/ui-components';
 import { Widget } from '@lumino/widgets';
 
 const KERNEL_PREFIX = 'wxd-spark'; // kernels installed inside a Spark lab
-const LAB_KERNEL = 'wxd-lab'; // local kernel that runs in a Spark lab (server extension)
+const LAB_PREFIX = 'wxd-lab-'; // kernels that run in a Spark lab, one per running lab (server extension)
 const NEW_LAB = '__new__';
 const NEW_ENGINE = '__new_engine__';
 
-const isWxdKernel = (name: string) => name.startsWith(KERNEL_PREFIX) || name === LAB_KERNEL;
+const isLabKernel = (name: string) => name.startsWith(LAB_PREFIX);
+const isWxdKernel = (name: string) => name.startsWith(KERNEL_PREFIX) || isLabKernel(name);
 
 const icon = new LabIcon({
   name: 'jupyterlab-wxd:icon',
@@ -88,6 +89,14 @@ interface Lab {
   state: string;
 }
 
+interface LabKernel {
+  engine: string;
+  engine_name: string;
+  id: string;
+  name: string;
+  root: string | null;
+}
+
 interface Instance {
   connected: boolean;
   user: string | null;
@@ -95,7 +104,9 @@ interface Instance {
   region: string | null;
   catalogs: string[];
   engines: Engine[];
-  lab: { engine: string; engine_name: string; id: string; name: string; catalogs: string[]; root: string } | null;
+  lab: (LabKernel & { catalogs: string[]; kernel: string }) | null;
+  default_catalogs: string[];
+  lab_kernels: Record<string, LabKernel>; // kernel name -> lab, for every running lab
 }
 
 interface EngineOptions {
@@ -233,6 +244,24 @@ class WxdPanel extends Widget {
     tracker.currentChanged.connect(() => this.watch(tracker.currentWidget));
     this.watch(tracker.currentWidget);
     void this.loadInstance();
+    // labs start and stop: pick up their kernels (the server re-checks every 30 s)
+    window.setInterval(() => void this.pollInstance(), 30000);
+  }
+
+  private async pollInstance() {
+    if (!this.inst?.connected || this.instBusy) {
+      return;
+    }
+    try {
+      const before = JSON.stringify(this.inst.lab_kernels);
+      this.inst = await api<Instance>('state');
+      this.syncSpecs();
+      if (JSON.stringify(this.inst.lab_kernels) !== before && this.isVisible) {
+        this.paintInstance();
+      }
+    } catch {
+      // try again next time
+    }
   }
 
   private watch(nb: NotebookPanel | null) {
@@ -260,7 +289,7 @@ class WxdPanel extends Widget {
     if (status === 'idle' && (this.lastStatus === 'starting' || this.lastStatus === 'restarting')) {
       void this.refresh();
     }
-    if (status === 'dead' && this.kernelName() === LAB_KERNEL) {
+    if (status === 'dead' && isLabKernel(this.kernelName())) {
       this.message = { cls: 'wxd-err', text: 'The lab kernel stopped. Check the Jupyter server log ([wxd-lab] lines), ' +
         'then use Launch Spark again.' };
       this.paintNotebook([]);
@@ -278,9 +307,21 @@ class WxdPanel extends Widget {
   }
 
   // =============================================================== instance section
+  private labKernelKeys = '';
+
+  /** The kernel list changes with the running labs – refresh JupyterLab's copy when ours changed. */
+  private syncSpecs() {
+    const keys = Object.keys(this.inst?.lab_kernels ?? {}).sort().join(',');
+    if (keys !== this.labKernelKeys) {
+      this.labKernelKeys = keys;
+      void this.app.serviceManager.kernelspecs.refreshSpecs();
+    }
+  }
+
   private async loadInstance() {
     try {
       this.inst = await api<Instance>('state');
+      this.syncSpecs();
     } catch (e) {
       // 404: no server extension (JupyterLab inside a Spark lab) – only the notebook section is shown
       this.inst = null;
@@ -301,6 +342,7 @@ class WxdPanel extends Widget {
       this.instMsg = { cls: 'wxd-err', text: String((e as Error).message) };
     }
     this.instBusy = '';
+    this.syncSpecs();
     this.paintInstance();
   }
 
@@ -323,8 +365,8 @@ class WxdPanel extends Widget {
       });
       nodes.push(el('div', { className: 'wxd-who' },
         el('span', { className: 'wxd-ok' }, '● '), `${i.user ?? 'connected'} · ${i.region ?? ''}`, off));
-      const onLab = this.kernelName() === LAB_KERNEL && i.lab && !this.chooseLab;
-      nodes.push(...(onLab ? this.labSummary(i) : this.launchForm(i)));
+      const lk = i.lab_kernels[this.kernelName()];
+      nodes.push(...(lk && !this.chooseLab ? this.labSummary(lk) : this.launchForm(i)));
     }
     if (this.instBusy) {
       nodes.push(el('p', { className: 'wxd-sub' }, this.instBusy));
@@ -359,7 +401,7 @@ class WxdPanel extends Widget {
     ];
   }
 
-  private labSummary(i: Instance): Node[] {
+  private labSummary(lk: LabKernel): Node[] {
     const change = el('button', {}, 'Change lab or catalogs');
     change.onclick = () => {
       this.chooseLab = true;
@@ -367,8 +409,8 @@ class WxdPanel extends Widget {
     };
     return [
       el('div', { className: 'wxd-box' },
-        el('div', {}, 'Spark lab ', el('b', {}, i.lab!.name)),
-        el('div', { className: 'wxd-sub' }, `engine ${i.lab!.engine_name} · files in ${i.lab!.root}`)),
+        el('div', {}, 'Spark lab ', el('b', {}, lk.name)),
+        el('div', { className: 'wxd-sub' }, `engine ${lk.engine_name}` + (lk.root ? ` · files in ${lk.root}` : ''))),
       el('div', { className: 'wxd-row' }, change)
     ];
   }
@@ -491,13 +533,17 @@ class WxdPanel extends Widget {
     }
 
     if (this.picked === null) {
-      this.picked = new Set(i.lab?.catalogs ?? []);
+      this.picked = new Set(i.default_catalogs);
     }
     const picked = this.picked;
     nodes.push(el('div', { className: 'wxd-field' }, 'Catalogs for spark'),
       el('div', { className: 'wxd-cats' }, ...i.catalogs.map(c => {
         const cb = el('input', { type: 'checkbox', checked: picked.has(c) });
-        cb.onchange = () => (cb.checked ? picked.add(c) : picked.delete(c));
+        cb.onchange = () => {
+          cb.checked ? picked.add(c) : picked.delete(c);
+          // also the default for lab kernels picked from the launcher / kernel menu
+          void api<Instance>('catalogs', { catalogs: [...picked] }).then(r => (this.inst = r)).catch(() => undefined);
+        };
         return el('label', {}, cb, c);
       })));
 
@@ -505,16 +551,24 @@ class WxdPanel extends Widget {
                       this.nb ? 'Launch Spark for this notebook' : 'Launch Spark in a new notebook');
     launch.onclick = () => void this.instCall('Preparing the lab (the first time takes up to a minute)…', async () => {
       this.inst = await api<Instance>('use', { engine: this.engine, lab: this.lab, catalogs: [...picked] });
+      const kernel = this.inst.lab!.kernel;
+      await this.app.serviceManager.kernelspecs.refreshSpecs();
       this.chooseLab = false;
       this.instBusy = 'Starting the kernel in the lab…';
       this.paintInstance();
       if (this.nb) {
-        await this.nb.sessionContext.changeKernel({ name: LAB_KERNEL });
+        await this.nb.sessionContext.changeKernel({ name: kernel });
       } else {
-        await this.app.commands.execute('notebook:create-new', { kernelName: LAB_KERNEL });
+        await this.app.commands.execute('notebook:create-new', { kernelName: kernel });
       }
     });
     const row = el('div', { className: 'wxd-row' }, launch);
+    const running = Object.values(i.lab_kernels);
+    if (running.length) {
+      nodes.push(el('p', { className: 'wxd-sub' },
+        `Running labs are also in the kernel list (launcher, Kernel ▸ Change Kernel): ` +
+        running.map(l => `watsonx.data Spark · ${l.name}`).join(', ') + '. Unticked catalogs = all catalogs.'));
+    }
     if (this.chooseLab) {
       const cancel = el('button', {}, 'Cancel');
       cancel.onclick = () => {
@@ -838,7 +892,7 @@ class WxdPanel extends Widget {
       return this.renderSwitch();
     }
     this.paintNotebook([el('p', { className: 'wxd-sub' },
-      this.kernelName() === LAB_KERNEL ? 'Waiting for the kernel in the Spark lab…' : 'Loading catalogs…')]);
+      isLabKernel(this.kernelName()) ? 'Waiting for the kernel in the Spark lab…' : 'Loading catalogs…')]);
     try {
       this.draw(await evalJson(nb, 'wxd._panel_state()'));
     } catch (e) {

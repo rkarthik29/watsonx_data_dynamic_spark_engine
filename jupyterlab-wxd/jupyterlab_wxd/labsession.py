@@ -6,17 +6,8 @@ from typing import Callable
 import wxd_client
 import wxd_lab
 
-LAB_KERNEL = "wxd-lab"
-LAB_KERNEL_TITLE = "watsonx.data Spark (lab)"
-
-# Handed from the Jupyter server to the lab kernel process through its environment (never written to
-# disk). WXD_LAB_* describe the lab chosen in the sidebar.
-ENV_KEY, ENV_CRN, ENV_BASE = "WXD_API_KEY", "WXD_INSTANCE_CRN", "WXD_BASE_URL"
-ENV_ENGINE, ENV_LAB, ENV_WS = "WXD_LAB_ENGINE", "WXD_LAB_ID", "WXD_LAB_WS"
-ENV_MODE, ENV_PYTHON, ENV_HOME, ENV_ROOT = "WXD_LAB_EXEC_MODE", "WXD_LAB_PYTHON", "WXD_LAB_HOME", "WXD_LAB_ROOT"
-ENV_CATALOGS = "WXD_LAB_CATALOGS"
-REQUIRED = (ENV_KEY, ENV_CRN, ENV_BASE, ENV_ENGINE, ENV_LAB, ENV_WS, ENV_MODE, ENV_PYTHON, ENV_HOME, ENV_ROOT)
-ALL_ENV = REQUIRED + (ENV_CATALOGS,)
+LAB_KERNEL_PREFIX = "wxd-lab-"  # + lab id: one kernelspec per running lab
+LAB_KERNEL_TITLE = "watsonx.data Spark"
 
 
 def sql_user(client: wxd_client.WxdClient) -> str:

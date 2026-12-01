@@ -142,6 +142,7 @@ def connect(*names: str):
     SparkSession = _import_pyspark()
     spark = SparkSession.getActiveSession()
     if spark is None:
+        _check_driver_port_free()
         b = SparkSession.builder.appName(APP_NAME)
         for k, v in conf.items():
             b = b.config(k, v)
@@ -165,6 +166,43 @@ def connect(*names: str):
     if not _state.get("quiet"):
         _warn_if_no_executors(spark)
     return spark
+
+
+def _lab_driver_port() -> int | None:
+    """spark.driver.port from the lab's spark-defaults.conf (labs pin it, e.g. 6067)."""
+    home = os.environ.get("SPARK_HOME", "/opt/ibm/spark")
+    for path in (f"{home}/conf/spark-defaults.conf", "/opt/ibm/spark/conf/spark-defaults.conf"):
+        try:
+            with open(path, encoding="utf-8") as f:
+                for line in f:
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[0] == "spark.driver.port":
+                        return int(parts[1])
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def _check_driver_port_free():
+    """A Spark lab can run one SparkSession at a time: the driver's ports are fixed in the lab's config, and a
+    second driver falls back to other ports its executors can't reach (it would wait for executors forever).
+    Fail fast instead."""
+    import socket
+
+    port = _lab_driver_port()
+    if not port:
+        return
+    s = socket.socket()
+    s.settimeout(1)
+    try:
+        in_use = s.connect_ex(("127.0.0.1", port)) == 0
+    finally:
+        s.close()
+    if in_use:
+        raise RuntimeError(
+            f"Another notebook in this Spark lab already has a Spark session (driver port {port} is in use). "
+            "A lab runs one Spark session at a time: shut down that notebook's kernel "
+            "(Kernel ▸ Shut Down Kernel), then run this again – or use another lab.")
 
 
 def _warn_if_no_executors(spark, wait: int = 15):

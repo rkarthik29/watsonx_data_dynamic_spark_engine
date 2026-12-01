@@ -1,9 +1,11 @@
 """REST endpoints for the watsonx.data sidebar, under <base_url>/wxd/api/.
 
 The browser can't call IBM Cloud directly (CORS), so the Jupyter server does it. The connection (API
-key + CRN) lives in this server's memory only. When the sidebar launches Spark on a lab, the lab's
-details and the credentials are put in this server's environment, where the "watsonx.data Spark (lab)"
-kernels started afterwards pick them up – nothing is written to disk.
+key + CRN) lives in this server's memory only – nothing is written to disk.
+
+While connected, every running Spark lab gets a kernelspec "watsonx.data Spark · <lab> (<engine>)" (kept
+in sync every 30 s), so it can be picked in the launcher or the kernel menu. Those kernels run in the lab
+through the lab hub (hub.py), which holds the one connection per lab the gateway allows.
 """
 from __future__ import annotations
 
@@ -20,9 +22,12 @@ from jupyter_server.utils import url_path_join
 
 import wxd_client as wc
 
+from . import hub as H
 from . import labsession as L
 
-STATE: dict = {"client": None, "user": None, "catalogs": [], "engines": [], "lab": None}
+STATE: dict = {"client": None, "user": None, "catalogs": [], "engines": [], "lab": None,
+               "default_catalogs": [], "lab_kernels": {}}
+SPEC_SYNC_SECONDS = 30
 
 
 def _message(e: Exception) -> str:
@@ -76,7 +81,8 @@ def _public_state() -> dict:
         "catalogs": STATE["catalogs"],
         "engines": STATE["engines"],
         "lab": STATE["lab"],
-        "kernel": L.LAB_KERNEL,
+        "default_catalogs": STATE["default_catalogs"],
+        "lab_kernels": STATE["lab_kernels"],
     }
 
 
@@ -132,16 +138,19 @@ class ConnectHandler(_Base):
         client.token()  # checks the key
         catalogs = sorted(wc.catalog_name(c) for c in client.list_catalogs())
         engines = [_engine(e) for e in client.list_spark_engines()]
-        _clear_env()
-        STATE.update(client=client, user=client.identity().get("email"), catalogs=catalogs, engines=engines, lab=None)
+        H.stop_all("connected to another instance")
+        STATE.update(client=client, user=client.identity().get("email"), catalogs=catalogs, engines=engines,
+                     lab=None, default_catalogs=[])
+        sync_lab_specs(self.log)
         return _public_state()
 
 
 class DisconnectHandler(_Base):
     @handler
     def post(self):
-        _clear_env()
-        STATE.update(client=None, user=None, catalogs=[], engines=[], lab=None)
+        H.stop_all("disconnected")
+        STATE.update(client=None, user=None, catalogs=[], engines=[], lab=None, default_catalogs=[])
+        sync_lab_specs(self.log)
         return _public_state()
 
 
@@ -275,54 +284,95 @@ class CapacitiesHandler(_Base):
 class UseHandler(_Base):
     @handler
     def post(self):
-        """Get a running lab ready for kernels (ipykernel + the wxd helper) and make it the lab that new
-        "watsonx.data Spark (lab)" kernels run on, with `spark` for the given catalogs."""
+        """Get a running lab ready for kernels (one shared connection, ipykernel + the wxd helper) and set the
+        catalogs `spark` is ready for in new lab kernels. Returns the lab's kernel name to switch to."""
         b, c = self.body(), self.client()
         engine, lab = b.get("engine"), b.get("lab")
         catalogs = [x for x in b.get("catalogs") or [] if x in STATE["catalogs"]]
-        url, detail = L.ws_url(c, engine, lab)
-        if not L.is_running(detail):
-            raise RuntimeError(f"The lab is {L.lab_state(detail)} – wait until it is running, then try again.")
-        sess = L.open_lab(c, url, note=lambda line: self.log.info("wxd lab: %s", line))
-        try:
-            mode = sess.detect_exec_mode()
-            python = sess.install_helpers()
-            home, root = sess.home(), sess.root()
-        finally:
-            sess.close(stop_jupyter=False)
-        env = {L.ENV_KEY: c.api_key, L.ENV_CRN: c.instance_crn, L.ENV_BASE: c.base_url,
-               L.ENV_ENGINE: engine, L.ENV_LAB: lab, L.ENV_WS: url, L.ENV_MODE: mode,
-               L.ENV_PYTHON: python, L.ENV_HOME: home, L.ENV_ROOT: root, L.ENV_CATALOGS: ",".join(catalogs)}
-        os.environ.update(env)  # inherited by kernels started from now on
+        hub = H.hub_for(_client, engine, lab, self.log)
+        info = hub.prepare()
         engine_name = next((e["name"] for e in STATE["engines"] if e["id"] == engine), engine)
-        name = L.lab_name(detail)
-        if name == lab:  # the lab details may not carry the name; the list does
-            name = next((L.lab_name(x) for x in c.list_labs(engine) if L.lab_id(x) == lab), lab)
-        STATE["lab"] = {"engine": engine, "engine_name": engine_name, "id": lab, "name": name,
-                        "catalogs": catalogs, "root": root}
+        name = next((L.lab_name(x) for x in c.list_labs(engine) if L.lab_id(x) == lab), lab)
+        kernel = write_lab_spec(engine, engine_name, lab, name)
+        STATE["lab_kernels"][kernel] = {"engine": engine, "engine_name": engine_name, "id": lab, "name": name,
+                                        "root": info["root"]}
+        STATE["default_catalogs"] = catalogs
+        STATE["lab"] = {**STATE["lab_kernels"][kernel], "catalogs": catalogs, "kernel": kernel}
         return _public_state()
 
 
-def _clear_env():
-    for k in L.ALL_ENV:
-        os.environ.pop(k, None)
+class CatalogsHandler(_Base):
+    @handler
+    def post(self):
+        """Catalogs `spark` is ready for in lab kernels started from now on (none ticked = all)."""
+        STATE["default_catalogs"] = [x for x in self.body().get("catalogs") or [] if x in STATE["catalogs"]]
+        return _public_state()
 
 
-def install_kernelspec(log=None):
-    """The "watsonx.data Spark (lab)" kernelspec, pointing at this Python."""
+def _client() -> wc.WxdClient:
+    if STATE["client"] is None:
+        raise RuntimeError("Not connected to watsonx.data – connect in the watsonx.data sidebar.")
+    return STATE["client"]
+
+
+def _catalogs_for_kernel() -> str:
+    return ",".join(STATE["default_catalogs"]) or "*"
+
+
+def _kernels_dir() -> Path:
     from jupyter_core.paths import jupyter_data_dir
 
-    spec = {"argv": [sys.executable, "-m", "jupyterlab_wxd.remote_kernel", "-f", "{connection_file}"],
-            "display_name": L.LAB_KERNEL_TITLE, "language": "python",
+    return Path(jupyter_data_dir()) / "kernels"
+
+
+def lab_kernel_name(lab: str) -> str:
+    return L.LAB_KERNEL_PREFIX + "".join(ch for ch in lab.lower() if ch.isalnum())[:12]
+
+
+def write_lab_spec(engine: str, engine_name: str, lab: str, name: str) -> str:
+    kernel = lab_kernel_name(lab)
+    spec = {"argv": [sys.executable, "-m", "jupyterlab_wxd.remote_kernel", "-f", "{connection_file}",
+                     "--engine", engine, "--lab", lab],
+            "display_name": f"{L.LAB_KERNEL_TITLE} · {name} ({engine_name})", "language": "python",
             "interrupt_mode": "message",  # interrupts travel to the lab over the control channel
-            "metadata": {"debugger": False}}
-    path = Path(jupyter_data_dir()) / "kernels" / L.LAB_KERNEL / "kernel.json"
+            "metadata": {"debugger": False, "wxd": {"engine": engine, "lab": lab}}}
+    path = _kernels_dir() / kernel / "kernel.json"
     text = json.dumps(spec, indent=1)
     if not path.exists() or path.read_text() != text:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
-        if log:
-            log.info("wxd: installed kernelspec %s", path)
+    return kernel
+
+
+def sync_lab_specs(log=None):
+    """One kernelspec per running lab while connected; none otherwise (also removes old ones)."""
+    import shutil
+
+    wanted: dict[str, dict] = {}
+    c = STATE["client"]
+    if c is not None:
+        for e in STATE["engines"]:
+            try:
+                labs = c.list_labs(e["id"])
+            except Exception:  # noqa: BLE001 - e.g. no permission, or a blip: keep what we had
+                wanted.update({k: v for k, v in STATE["lab_kernels"].items() if v["engine"] == e["id"]})
+                continue
+            for x in labs:
+                if L.is_running(x):
+                    lab = L.lab_id(x)
+                    kernel = write_lab_spec(e["id"], e["name"], lab, L.lab_name(x))
+                    old = STATE["lab_kernels"].get(kernel, {})
+                    wanted[kernel] = {"engine": e["id"], "engine_name": e["name"], "id": lab,
+                                      "name": L.lab_name(x), "root": old.get("root")}
+    d = _kernels_dir()
+    if d.exists():
+        for p in d.iterdir():
+            if (p.name == L.LAB_KERNEL_PREFIX.rstrip("-") or p.name.startswith(L.LAB_KERNEL_PREFIX)) \
+                    and p.name not in wanted:
+                shutil.rmtree(p, ignore_errors=True)
+                if log:
+                    log.info("wxd: removed kernelspec %s", p.name)
+    STATE["lab_kernels"] = wanted
 
 
 def setup(server_app):
@@ -331,10 +381,36 @@ def setup(server_app):
     routes = [("state", StateHandler), ("connect", ConnectHandler), ("disconnect", DisconnectHandler),
               ("refresh", RefreshHandler), ("labs", LabsHandler), ("use", UseHandler),
               ("engine_options", EngineOptionsHandler), ("engines", EnginesHandler),
-              ("capacities", CapacitiesHandler), ("lab_options", LabOptionsHandler)]
+              ("capacities", CapacitiesHandler), ("lab_options", LabOptionsHandler),
+              ("catalogs", CatalogsHandler)]
     web_app.add_handlers(".*$", [(url_path_join(base, p), h) for p, h in routes])
+    log = server_app.log
+
+    import atexit
+    import shutil
+    import tempfile
+
+    # a private (0700) temp dir: unix socket paths are limited to ~104 characters, too short for some
+    # Jupyter runtime dirs
+    sock_dir = tempfile.mkdtemp(prefix="wxd-")
     try:
-        install_kernelspec(server_app.log)
+        broker = H.Broker(os.path.join(sock_dir, "broker.sock"), _client, _catalogs_for_kernel, log)
+        os.environ["WXD_BROKER"] = broker.path  # inherited by the lab kernels' processes
+        atexit.register(lambda: (broker.close(), shutil.rmtree(sock_dir, ignore_errors=True)))
+    except OSError as e:
+        log.error("wxd: lab kernels are unavailable – could not create the kernel socket: %s", e)
+
+    try:
+        sync_lab_specs(log)  # not connected yet: removes lab kernelspecs left from a previous run
     except Exception as e:  # noqa: BLE001
-        server_app.log.warning("wxd: could not install the %s kernelspec: %s", L.LAB_KERNEL, e)
-    server_app.log.info("watsonx.data sidebar API at %s", base)
+        log.warning("wxd: %s", e)
+
+    async def periodic_sync():
+        if STATE["client"] is not None:
+            try:
+                await asyncio.get_running_loop().run_in_executor(None, sync_lab_specs, log)
+            except Exception as e:  # noqa: BLE001
+                log.warning("wxd: could not refresh lab kernels: %s", e)
+
+    tornado.ioloop.PeriodicCallback(periodic_sync, SPEC_SYNC_SECONDS * 1000).start()
+    log.info("watsonx.data sidebar API at %s", base)

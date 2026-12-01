@@ -245,11 +245,11 @@ class LabSession:
 
     # ------------------------------------------------- remote commands
     # The lab's sshd (a Go server) may not accept every channel request type, so try,
-    # in order: exec "bash -lc <cmd>", exec "bash" with the script on stdin (what VS Code
-    # Remote-SSH does), an interactive shell, a shell with a pseudo-terminal, and finally
-    # exec sent without asking for a reply (for servers that never answer requests).
-    # The first style that works is remembered.
-    EXEC_MODES = ("exec", "exec_stdin", "shell", "pty_shell", "exec_noreply")
+    # in order: exec "bash -lc <cmd>", an interactive shell (what watsonx.data's labs accept),
+    # exec "bash" with the script on stdin (what VS Code Remote-SSH does), a shell with a
+    # pseudo-terminal, and finally exec sent without asking for a reply (for servers that never
+    # answer requests). The first style that works is remembered.
+    EXEC_MODES = ("exec", "shell", "exec_stdin", "pty_shell", "exec_noreply")
     REQUEST_TIMEOUT = 20  # seconds to wait for the lab to answer an exec/shell/pty request
 
     progress: Callable[[str], None] | None = None  # UI hook: receives one line per remote command
