@@ -143,6 +143,7 @@ def connect(*names: str):
     spark = SparkSession.getActiveSession()
     if spark is None:
         _check_driver_port_free()
+        _fix_java_tool_options()
         b = SparkSession.builder.appName(APP_NAME)
         for k, v in conf.items():
             b = b.config(k, v)
@@ -173,6 +174,22 @@ def connect(*names: str):
     if not _state.get("quiet"):
         _warn_if_no_executors(spark)
     return spark
+
+
+def _fix_java_tool_options():
+    """Some labs set JAVA_TOOL_OPTIONS with literal quotes, e.g. "'-Duser.home='". HotSpot JVMs strip them,
+    but IBM's OpenJ9 doesn't – it rejects "'-Duser.home='" as an unknown option and Spark can't start
+    (JVMJ9VM007E, then PySpark's JAVA_GATEWAY_EXITED). Drop the quotes; the options stay the same."""
+    import shlex
+
+    value = os.environ.get("JAVA_TOOL_OPTIONS")
+    if not value or ("'" not in value and '"' not in value):
+        return
+    try:
+        tokens = shlex.split(value)  # removes the quoting, keeps each option whole
+    except ValueError:
+        tokens = [t.strip("'\"") for t in value.split()]
+    os.environ["JAVA_TOOL_OPTIONS"] = " ".join(tokens)
 
 
 def _kernel_log_tail(lines: int = 40) -> tuple[str, str]:
