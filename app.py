@@ -1553,6 +1553,8 @@ def start_jupyter(eid: str, lab: dict, password: str):
             launcher = sess.ensure_jupyter()
             st.write(f"Installing the **{wxd_lab.KERNEL_DISPLAY_NAME}** kernel…")
             sess.install_kernel([wxd.catalog_name(c) for c in catalogs])
+            st.write("Installing the **watsonx.data** sidebar…")
+            sess.install_labextension()
             st.write(f"Starting JupyterLab (`{launcher}`)…")
             # passed to JupyterLab's environment (inherited by its kernels), never written to disk
             sess.start_jupyter(launcher, env={

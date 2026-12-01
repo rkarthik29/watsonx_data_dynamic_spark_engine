@@ -10,3 +10,8 @@ apikey*.json
 .streamlit/secrets.toml
 # CBR experiment (not part of the demo; contains account/IP details)
 cbr_*
+
+# sidebar extension build inputs (the built jupyterlab-wxd/labextension is committed)
+jupyterlab-wxd/node_modules/
+jupyterlab-wxd/lib/
+*.tsbuildinfo

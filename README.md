@@ -74,6 +74,14 @@ uploads `wxd_quickstart.ipynb`, forwards it to `localhost` and embeds it.
 *· all catalogs*): pick one and `spark` is ready for that catalog – it starts on first use, so opening a notebook
 doesn't take the lab's executors. *watsonx.data Spark (pick catalogs)* lets you choose in the notebook.
 
+**Sidebar.** A *watsonx.data* icon in JupyterLab's left bar opens a panel for the active notebook: tick
+catalogs and click **Connect** (`spark` in that notebook is connected to them), see what's connected and how
+many executors it has, enter an API key if the kernel has none, or switch a plain-Python notebook to the
+watsonx.data Spark kernel. It runs everything in the notebook's own kernel. The extension is
+`jupyterlab-wxd/` (built output in `jupyterlab-wxd/labextension/`, installed by the app when JupyterLab starts);
+to rebuild it for JupyterLab 4.6: `pip install jupyterlab==4.6.4 jupyter_builder==1.3.0`, then in
+`jupyterlab-wxd/`: `npm install && npx tsc && jupyter labextension build .`
+
 In a notebook on any *watsonx.data Spark* kernel, `wxd` is preloaded (`wxd_kernel.py` + `wxd_conf.py`, copied to
 `~/.wxd` in the lab):
 
@@ -155,5 +163,6 @@ Under **Catalog / metastore settings** you can:
 - `wxd_lab.py` — Spark lab gateway (WebSocket⇄SSH), JupyterLab launch, kernel install, port forward
 - `wxd_conf.py` — Spark conf for catalog + bucket access (shared by the app and the lab kernel)
 - `wxd_kernel.py` — the `wxd` helper loaded by the watsonx.data Spark kernel
+- `jupyterlab-wxd/` — JupyterLab sidebar extension for picking catalogs (TypeScript + prebuilt output)
 - `runner.py` — upload once; runs editor code passed inline in the job request
 - `sample_job.py` — example PySpark job that uses the injected catalog

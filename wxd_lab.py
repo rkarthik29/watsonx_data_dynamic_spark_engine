@@ -35,6 +35,7 @@ CONFIG_PATH = "~/.jupyter/wxd_embed_config.py"
 LOG_PATH = "~/.wxd_jupyter.log"
 KERNEL_NAME = "wxd-spark"
 KERNEL_DISPLAY_NAME = "watsonx.data Spark"
+LABEXTENSION_NAME = "jupyterlab-wxd"
 
 
 # ===================================================== WebSocket ⇄ TCP gateway
@@ -421,14 +422,20 @@ class LabSession:
         finally:
             chan.close()
 
-    def write_file(self, path: str, content: str):
-        """Write a remote file via the shell (no SFTP needed). `path` may use $HOME."""
-        b64 = base64.b64encode(content.encode()).decode()
-        rc, out = self.run(
-            f'mkdir -p "$(dirname "{path}")" && printf %s {b64} | base64 -d > "{path}"', timeout=60,
-            show=f"write {path}")
-        if rc != 0:
-            raise RuntimeError(f"Could not write {path} in the lab: {out[-500:]}")
+    WRITE_CHUNK = 12000  # base64 chars per command (a multiple of 4, so each chunk decodes on its own)
+
+    def write_file(self, path: str, content: str | bytes):
+        """Write a remote file via the shell (no SFTP needed), in chunks. `path` may use $HOME."""
+        data = content.encode() if isinstance(content, str) else content
+        b64 = base64.b64encode(data).decode()
+        chunks = [b64[i:i + self.WRITE_CHUNK] for i in range(0, len(b64), self.WRITE_CHUNK)] or [""]
+        for n, chunk in enumerate(chunks):
+            prep = f'mkdir -p "$(dirname "{path}")" && ' if n == 0 else ""
+            redirect = ">" if n == 0 else ">>"
+            rc, out = self.run(f'{prep}printf %s {chunk} | base64 -d {redirect} "{path}"', timeout=60,
+                               show=f"write {path}" + (f" ({n + 1}/{len(chunks)})" if len(chunks) > 1 else ""))
+            if rc != 0:
+                raise RuntimeError(f"Could not write {path} in the lab: {out[-500:]}")
 
     # ---------------------------------------------------------- jupyter
     def ensure_jupyter(self, install_timeout: int = 900) -> str:
@@ -480,6 +487,24 @@ class LabSession:
                     "display_name": title, "language": "python", "env": env, "metadata": {"debugger": True}}
             self.write_file(f"{kdir}/{name}/kernel.json", json.dumps(spec, indent=1))
         return python
+
+    def install_labextension(self) -> int:
+        """Copy the prebuilt "watsonx.data" sidebar (jupyterlab-wxd/labextension) to the lab's user
+        labextensions directory; JupyterLab loads it when it (re)starts. Returns the number of files."""
+        src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "jupyterlab-wxd", "labextension")
+        if not os.path.isdir(src):
+            self._note("sidebar extension not built (jupyterlab-wxd/labextension missing) – skipped")
+            return 0
+        dest = f"{self.home()}/.local/share/jupyter/labextensions/{LABEXTENSION_NAME}"
+        self.run(f"rm -rf {dest}", timeout=30)
+        n = 0
+        for root, _, files in os.walk(src):
+            for f in files:
+                rel = os.path.relpath(os.path.join(root, f), src)
+                with open(os.path.join(root, f), "rb") as fh:
+                    self.write_file(f"{dest}/{rel}", fh.read())
+                n += 1
+        return n
 
     def home(self) -> str:
         if not getattr(self, "_home", None):

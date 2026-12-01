@@ -162,7 +162,8 @@ def connect(*names: str):
     _state["connected"] = list(names)
     _publish(spark)
     print(f"✅ spark is connected to: {', '.join(names)}")
-    _warn_if_no_executors(spark)
+    if not _state.get("quiet"):
+        _warn_if_no_executors(spark)
     return spark
 
 
@@ -184,12 +185,22 @@ def _warn_if_no_executors(spark, wait: int = 15):
         pass
 
 
-def _publish(spark):
-    """Make `spark` available in the notebook even when connected from the picker's button."""
+def _user_ns() -> dict | None:
+    """The notebook's namespace. IPython's `get_ipython` builtin only exists while a cell runs (not
+    when the sidebar evaluates user_expressions), so import it explicitly."""
     try:
-        get_ipython().user_ns["spark"] = spark  # noqa: F821 - defined inside IPython
-    except NameError:
-        pass
+        from IPython import get_ipython
+        ip = get_ipython()
+        return ip.user_ns if ip is not None else None
+    except ImportError:
+        return None
+
+
+def _publish(spark):
+    """Make `spark` available in the notebook even when connected from the picker or the sidebar."""
+    ns = _user_ns()
+    if ns is not None:
+        ns["spark"] = spark
 
 
 def picker():
@@ -257,3 +268,50 @@ def autostart():
     names = tuple(c for c in os.environ.get("WXD_CONNECT", "").split(",") if c)
     if names:
         _publish(LazySpark(names))
+
+
+# ------------------------------------------------------------------ sidebar panel
+# Called by the "watsonx.data" JupyterLab sidebar (jupyterlab-wxd) as silent user_expressions in the
+# active notebook's kernel. They never prompt for input: without a key the panel asks for it itself.
+class _Json:
+    def __init__(self, data: dict):
+        self.data = data
+
+    def _repr_json_(self):
+        return self.data
+
+    def __repr__(self):
+        return json.dumps(self.data)
+
+
+def _executors(spark) -> int | None:
+    try:
+        return len(spark.sparkContext._jsc.sc().statusTracker().getExecutorInfos()) - 1  # minus the driver
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _panel_state() -> _Json:
+    d = {"has_key": bool(_state["key"] or os.environ.get("WXD_API_KEY")), "catalogs": [], "user": None,
+         "connected": list(_state["connected"]), "pending": [], "executors": None, "error": None}
+    sp = (_user_ns() or {}).get("spark")
+    if isinstance(sp, LazySpark) and sp._session is None:
+        d["pending"] = list(sp._names)
+    if d["has_key"]:
+        try:
+            d["catalogs"] = catalogs()
+            d["user"] = _state["claims"].get("email")
+        except Exception as e:  # noqa: BLE001
+            d["error"] = str(e)
+    if _state["connected"] and sp is not None and not isinstance(sp, LazySpark):
+        d["executors"] = _executors(sp)
+    return _Json(d)
+
+
+def _panel_connect(names: list[str]) -> _Json:
+    _state["quiet"] = True
+    try:
+        connect(*names)
+    finally:
+        _state["quiet"] = False
+    return _panel_state()
