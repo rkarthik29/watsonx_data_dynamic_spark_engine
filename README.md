@@ -129,6 +129,7 @@ Under **Catalog / metastore settings** you can:
 
 ## Files
 
+- `dynamic_spark.md` — customer-facing walkthrough of every API call, the job conf and `runner.py`, with diagrams
 - `app.py` — Streamlit UI
 - `wxd_client.py` — small watsonx.data REST client plus a Spark conf builder for catalogs
 - `wxd_sql.py` — SQL execution via Presto or a Spark query server
