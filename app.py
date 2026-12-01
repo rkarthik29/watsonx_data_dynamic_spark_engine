@@ -1551,17 +1551,17 @@ def start_jupyter(eid: str, lab: dict, password: str):
             sess.detect_exec_mode()
             st.write("Checking for JupyterLab in the lab…")
             launcher = sess.ensure_jupyter()
+            st.write(f"Installing the **{wxd_lab.KERNEL_DISPLAY_NAME}** kernel…")
+            sess.install_kernel()
             st.write(f"Starting JupyterLab (`{launcher}`)…")
-            sess.start_jupyter(launcher)
-            conf = {}
-            for c in catalogs:
-                if wxd.catalog_name(c) in selected:
-                    conf.update(wxd.build_catalog_conf(c, client.api_key, include_credentials=False))
-            conf.update(das_conf([c for c in catalogs if wxd.catalog_name(c) in selected], include_key=False))
-            conf.pop("spark.wxd.catalog.type", None)
-            if selected:
-                conf["spark.wxd.catalog"] = ",".join(selected)
-            sess.write_notebook("wxd_quickstart.ipynb", wxd_lab.quickstart_notebook(conf, selected))
+            # passed to JupyterLab's environment (inherited by its kernels), never written to disk
+            sess.start_jupyter(launcher, env={
+                "WXD_INSTANCE_CRN": client.instance_crn,
+                "WXD_BASE_URL": client.base_url,
+                "WXD_CATALOGS": ",".join(selected),
+                "WXD_API_KEY": client.api_key,
+            }, secret_env=("WXD_API_KEY",))
+            sess.write_notebook("wxd_quickstart.ipynb", wxd_lab.quickstart_notebook(list(selected)))
             st.write("Forwarding JupyterLab to this machine…")
             sess.start_forward()
             LAB_SESSIONS[key] = sess
@@ -1665,7 +1665,9 @@ with tab_nb:
             else:
                 st.markdown("##### Start JupyterLab")
                 st.caption("Opens watsonx.data's gateway to the lab, starts JupyterLab inside it and embeds it "
-                           "here, with a `wxd_quickstart.ipynb` whose SparkSession includes your checked catalogs. "
+                           "here, with a **watsonx.data Spark** kernel: in a notebook, `wxd.connect()` lets you pick catalogs "
+                           "(your checked ones are pre-ticked) and gives you `spark`. Your API key is passed to "
+                           "JupyterLab's environment, not written to disk; without it the kernel asks for it. "
                            "Works when this app runs on your machine (the page is served from localhost).")
                 pw = st.text_input("Lab SSH password", type="password", key="lab_pw",
                                    placeholder="leave empty to use your API key",

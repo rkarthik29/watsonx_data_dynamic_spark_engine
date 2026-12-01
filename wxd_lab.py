@@ -17,6 +17,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import os
 import secrets
 import select
 import shlex
@@ -32,6 +33,8 @@ REMOTE_JUPYTER_PORT = 8888
 SESSIONS: dict = {}  # session key -> LabSession, survives Streamlit reruns/refreshes
 CONFIG_PATH = "~/.jupyter/wxd_embed_config.py"
 LOG_PATH = "~/.wxd_jupyter.log"
+KERNEL_NAME = "wxd-spark"
+KERNEL_DISPLAY_NAME = "watsonx.data Spark"
 
 
 # ===================================================== WebSocket ⇄ TCP gateway
@@ -278,12 +281,14 @@ class LabSession:
                 self.exec_log.append(f"{mode}: {type(e).__name__}: {e} ({time.time() - t0:.1f}s)")
         raise RuntimeError("The lab refused to run commands over SSH: " + "; ".join(self.exec_log[-3:]))
 
-    def run(self, cmd: str, timeout: int = 120) -> tuple[int, str]:
+    def run(self, cmd: str, timeout: int = 120, show: str | None = None) -> tuple[int, str]:
+        """Run a command in the lab. `show` replaces the command in progress notes (hide secrets)."""
         if not getattr(self, "exec_mode", None):
             self.detect_exec_mode()
         t0 = time.time()
         rc, out = getattr(self, f"_run_{self.exec_mode}")(cmd, timeout)
-        short = cmd if len(cmd) < 90 else cmd[:87] + "…"
+        shown = show or cmd
+        short = shown if len(shown) < 90 else shown[:87] + "…"
         self._note(f"$ {short}  → rc={rc} in {time.time() - t0:.1f}s")
         return rc, out
 
@@ -321,8 +326,10 @@ class LabSession:
 
     @staticmethod
     def _script(cmd: str, marker: str) -> str:
-        # the marker line carries the exit code, so we never depend on the server closing the channel
-        return f"echo {marker}S\n{cmd}\necho {marker}$?\n"
+        # the marker line carries the exit code, so we never depend on the server closing the channel.
+        # History is switched off first: in 'shell' modes bash is interactive and would otherwise save
+        # these commands (which can carry the API key) to ~/.bash_history on exit.
+        return f"unset HISTFILE; set +o history 2>/dev/null\necho {marker}S\n{cmd}\necho {marker}$?\n"
 
     @staticmethod
     def _read_until(chan, marker: str, timeout: int) -> tuple[int, str]:
@@ -418,7 +425,8 @@ class LabSession:
         """Write a remote file via the shell (no SFTP needed). `path` may use $HOME."""
         b64 = base64.b64encode(content.encode()).decode()
         rc, out = self.run(
-            f'mkdir -p "$(dirname "{path}")" && printf %s {b64} | base64 -d > "{path}"', timeout=60)
+            f'mkdir -p "$(dirname "{path}")" && printf %s {b64} | base64 -d > "{path}"', timeout=60,
+            show=f"write {path}")
         if rc != 0:
             raise RuntimeError(f"Could not write {path} in the lab: {out[-500:]}")
 
@@ -436,9 +444,51 @@ class LabSession:
             raise RuntimeError(f"JupyterLab is not installed in the lab and pip install failed:\n{out[-2000:]}")
         return "python3 -m jupyterlab"
 
-    def start_jupyter(self, launcher: str, frame_origins: str = "http://localhost:* http://127.0.0.1:*"):
-        rc, home = self.run("echo $HOME", timeout=30)
-        home = next((x.strip() for x in reversed(home.splitlines()) if x.strip().startswith("/")), "/home/spark")
+    def install_kernel(self) -> str:
+        """Install the "watsonx.data Spark" kernel: wxd_kernel.py + wxd_conf.py in ~/.wxd, an IPython
+        startup file that imports it as `wxd`, and a kernelspec. Returns the kernel's python."""
+        rc, out = self.run('python3 -c "import ipykernel, sys; print(sys.executable)"', timeout=30)
+        if rc != 0:
+            self._note("ipykernel not found – installing with pip…")
+            rc, out = self.run("python3 -m pip install --user --quiet ipykernel < /dev/null && "
+                               'python3 -c "import ipykernel, sys; print(sys.executable)"', timeout=600)
+            if rc != 0:
+                raise RuntimeError(f"Could not install ipykernel in the lab:\n{out[-1500:]}")
+        python = next(x.strip() for x in reversed(out.splitlines()) if x.strip().startswith("/"))
+        rc, _ = self.run(f'{python} -c "import ipywidgets"', timeout=30)
+        if rc != 0:  # catalog checkboxes; without it wxd.connect() lists catalogs instead
+            self._note("installing ipywidgets for the catalog picker…")
+            self.run(f"{python} -m pip install --user --quiet ipywidgets < /dev/null || true", timeout=600)
+
+        home = self.home()
+        for name in ("wxd_conf.py", "wxd_kernel.py"):
+            with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), name), encoding="utf-8") as f:
+                self.write_file(f"{home}/.wxd/{name}", f.read())
+        self.write_file(f"{home}/.wxd/ipython/profile_default/startup/00-wxd.py",
+                        "import os, sys\nsys.path.insert(0, os.path.expanduser('~/.wxd'))\n"
+                        "import wxd_kernel as wxd  # noqa: E402\n")
+        spec = {
+            "argv": [python, "-m", "ipykernel_launcher", "-f", "{connection_file}"],
+            "display_name": KERNEL_DISPLAY_NAME,
+            "language": "python",
+            "env": {"IPYTHONDIR": f"{home}/.wxd/ipython"},
+            "metadata": {"debugger": True},
+        }
+        self.write_file(f"{home}/.local/share/jupyter/kernels/{KERNEL_NAME}/kernel.json", json.dumps(spec, indent=1))
+        return python
+
+    def home(self) -> str:
+        if not getattr(self, "_home", None):
+            _, out = self.run("echo $HOME", timeout=30)
+            self._home = next((x.strip() for x in reversed(out.splitlines()) if x.strip().startswith("/")),
+                              "/home/spark")
+        return self._home
+
+    def start_jupyter(self, launcher: str, frame_origins: str = "http://localhost:* http://127.0.0.1:*",
+                      env: dict[str, str] | None = None, secret_env: tuple[str, ...] = ()):
+        """Start JupyterLab. `env` is exported to it (and so to its kernels) – never written to disk;
+        values of the `secret_env` names are masked in progress notes."""
+        home = self.home()
         rc, _ = self.run("test -d /home/spark/shared && test -w /home/spark/shared", timeout=30)
         self.root_dir = "/home/spark/shared" if rc == 0 else home
 
@@ -457,8 +507,10 @@ class LabSession:
         self.write_file(CONFIG_PATH.replace("~", "$HOME"), config)
 
         self.run("pkill -f wxd_embed_config || true", timeout=30)
-        self.run(f"nohup {launcher} --config={CONFIG_PATH} > {LOG_PATH} 2>&1 < /dev/null & disown; echo started",
-                 timeout=20)
+        exports = "".join(f"export {k}={shlex.quote(v)}; " for k, v in (env or {}).items())
+        shown = "".join(f"export {k}={'***' if k in secret_env else shlex.quote(v)}; " for k, v in (env or {}).items())
+        launch = f"nohup {launcher} --config={CONFIG_PATH} > {LOG_PATH} 2>&1 < /dev/null & disown; echo started"
+        self.run(exports + launch, timeout=20, show=shown + launch)
         deadline = time.time() + 90
         while time.time() < deadline:
             rc, _ = self.run(
@@ -500,24 +552,27 @@ class LabSession:
 
 
 # =========================================================== starter notebook
-def quickstart_notebook(spark_conf: dict[str, str], catalogs: list[str]) -> dict:
-    conf_lines = "".join(f"    .config({k!r}, {v!r})\n" for k, v in sorted(spark_conf.items()))
+def quickstart_notebook(catalogs: list[str]) -> dict:
+    """Starter notebook on the "watsonx.data Spark" kernel."""
     first = catalogs[0] if catalogs else "<catalog>"
+    pick = f"spark = wxd.connect({', '.join(repr(c) for c in catalogs)})" if catalogs else "wxd.connect()"
     cells = [
-        ("markdown", "# watsonx.data Spark lab\nThis notebook runs on your Spark lab. The SparkSession below "
-                     f"is pre-configured with the catalogs you checked in the app: **{', '.join(catalogs) or 'none'}**."),
-        ("code", "import os, sys, glob\n"
-                 "try:\n    import pyspark  # noqa: F401\n"
-                 "except ImportError:  # make the lab's Spark install importable\n"
-                 "    home = os.environ.get('SPARK_HOME', '/opt/ibm/spark')\n"
-                 "    sys.path[:0] = [f'{home}/python', *glob.glob(f'{home}/python/lib/py4j-*.zip')]\n"
-                 "from pyspark.sql import SparkSession\n\n"
-                 "spark = (\n    SparkSession.builder.appName('wxd-notebook')\n" + conf_lines + "    .getOrCreate()\n)\nspark"),
+        ("markdown",
+         "# watsonx.data Spark lab\n"
+         f"This notebook uses the **{KERNEL_DISPLAY_NAME}** kernel. It loads `wxd`, which connects a SparkSession "
+         "to watsonx.data catalogs through the session's Spark conf (nothing is associated with the engine).\n\n"
+         "- `wxd.catalogs()` – catalogs you can access\n"
+         "- `spark = wxd.connect(\"cat_a\", \"cat_b\")` – connect (call again to add catalogs)\n"
+         "- `wxd.connect()` – pick catalogs with checkboxes\n"
+         "- `wxd.status()` – who you are and what is connected\n\n"
+         "New notebooks: choose the *watsonx.data Spark* kernel in the launcher."),
+        ("code", "wxd.catalogs()"),
+        ("code", pick),
         ("code", f"spark.sql('SHOW NAMESPACES IN {first}').show(truncate=False)"),
     ]
     return {
         "nbformat": 4, "nbformat_minor": 5,
-        "metadata": {"kernelspec": {"name": "python3", "display_name": "Python 3", "language": "python"}},
+        "metadata": {"kernelspec": {"name": KERNEL_NAME, "display_name": KERNEL_DISPLAY_NAME, "language": "python"}},
         "cells": [
             {"cell_type": t, "metadata": {}, "source": src,
              **({"outputs": [], "execution_count": None} if t == "code" else {})}

@@ -1,0 +1,224 @@
+"""Helper loaded by the "watsonx.data Spark" Jupyter kernel in a Spark lab (imported as ``wxd``).
+
+    wxd.catalogs()                       # catalogs you can access (live from watsonx.data)
+    spark = wxd.connect("cat_a", "cat_b")  # SparkSession with those catalogs
+    spark = wxd.connect()                # pick catalogs with checkboxes
+
+Catalog access travels in the session's Spark conf (metastore over HTTPS + bucket access signed by
+watsonx.data), exactly as for the app's Spark jobs, so nothing is associated with the engine.
+
+The API key comes from the WXD_API_KEY environment variable (set when the app starts JupyterLab);
+if it is not there you are asked for it once per kernel, and it is kept only in this kernel's memory.
+"""
+from __future__ import annotations
+
+import base64
+import getpass
+import glob
+import json
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+import wxd_conf
+
+IAM_URL = "https://iam.cloud.ibm.com/identity/token"
+APP_NAME = "wxd-notebook"
+# watsonx.data's edge (Cloudflare) rejects urllib's default "Python-urllib/x.y" agent with error 1010
+USER_AGENT = "wxd-dynamic-spark-kernel/1.0"
+
+_state: dict = {"key": None, "token": None, "claims": {}, "catalogs": None, "connected": []}
+
+
+# ------------------------------------------------------------------ settings
+def _env(name: str) -> str:
+    v = os.environ.get(name, "").strip()
+    if not v:
+        raise RuntimeError(f"{name} is not set – start JupyterLab from the watsonx.data dynamic Spark app.")
+    return v
+
+
+def _api_key() -> str:
+    if not _state["key"]:
+        _state["key"] = os.environ.get("WXD_API_KEY", "").strip() or \
+            getpass.getpass("IBM Cloud API key (kept in this kernel's memory only): ").strip()
+    return _state["key"]
+
+
+def set_api_key(key: str | None = None):
+    """Use another API key in this kernel (asks for it when not given)."""
+    _state.update(key=(key or getpass.getpass("IBM Cloud API key: ")).strip(), token=None, catalogs=None)
+
+
+# ------------------------------------------------------------------ REST
+def _http(method: str, url: str, *, headers: dict, data: bytes | None = None) -> dict:
+    req = urllib.request.Request(url, data=data, headers={"User-Agent": USER_AGENT, **headers}, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            body = r.read()
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"{method} {url} → HTTP {e.code}: {e.read()[:300].decode('utf-8', 'replace')}") from None
+    return json.loads(body or b"{}")
+
+
+def _token() -> str:
+    if not _state["token"]:
+        data = urllib.parse.urlencode({"grant_type": "urn:ibm:params:oauth:grant-type:apikey",
+                                       "apikey": _api_key()}).encode()
+        tok = _http("POST", IAM_URL, data=data, headers={"Accept": "application/json",
+                    "Content-Type": "application/x-www-form-urlencoded"})["access_token"]
+        payload = tok.split(".")[1]
+        _state["claims"] = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        _state["token"] = tok
+    return _state["token"]
+
+
+def _api(path: str) -> dict:
+    headers = {"Authorization": f"Bearer {_token()}", "AuthInstanceId": _env("WXD_INSTANCE_CRN"),
+               "Accept": "application/json"}
+    return _http("GET", _env("WXD_BASE_URL").rstrip("/") + path, headers=headers)
+
+
+def _catalog_objects(refresh: bool = False) -> list[dict]:
+    if _state["catalogs"] is None or refresh:
+        try:
+            data = _api("/v3/catalogs")
+        except RuntimeError:
+            data = _api("/v2/catalogs")
+        _state["catalogs"] = data.get("catalogs", []) if isinstance(data, dict) else data
+    return _state["catalogs"]
+
+
+# ------------------------------------------------------------------ public API
+def catalogs(refresh: bool = False) -> list[str]:
+    """Names of the watsonx.data catalogs you can access."""
+    return [wxd_conf.catalog_name(c) for c in _catalog_objects(refresh)]
+
+
+def conf_for(names) -> dict[str, str]:
+    """Spark conf for the given catalogs (what connect() applies)."""
+    objs = {wxd_conf.catalog_name(c): c for c in _catalog_objects()}
+    missing = [n for n in names if n not in objs]
+    if missing:
+        raise ValueError(f"Unknown catalog(s) {missing}. Available: {sorted(objs)}")
+    key, conf, buckets = _api_key(), {}, {}
+    for n in names:
+        conf.update(wxd_conf.build_catalog_conf(objs[n], key))
+        buckets.update(wxd_conf.catalog_buckets(objs[n]))
+    _token()  # fills the claims (email) used for the bucket-access user
+    email = _state["claims"].get("email")
+    conf.update(wxd_conf.bucket_access_conf(
+        buckets, api_key=key, user=f"ibmlhapikey_{email}" if email else "ibmlhapikey",
+        base_url=_env("WXD_BASE_URL"), crn=_env("WXD_INSTANCE_CRN")))
+    conf.pop("spark.wxd.catalog.type", None)
+    conf["spark.wxd.catalog"] = ",".join(names)
+    return conf
+
+
+def _import_pyspark():
+    try:
+        import pyspark  # noqa: F401
+    except ImportError:  # make the lab's Spark install importable
+        home = os.environ.get("SPARK_HOME", "/opt/ibm/spark")
+        sys.path[:0] = [f"{home}/python", *glob.glob(f"{home}/python/lib/py4j-*.zip")]
+    from pyspark.sql import SparkSession
+    return SparkSession
+
+
+def connect(*names: str):
+    """SparkSession with the given catalogs. With no names, shows checkboxes to pick them.
+
+    Calling it again adds catalogs to the running session (Spark loads a catalog on first use);
+    restart the kernel to drop one."""
+    if not names:
+        return picker()
+    names = tuple(dict.fromkeys(_state["connected"] + list(names)))
+    conf = conf_for(names)
+    SparkSession = _import_pyspark()
+    spark = SparkSession.getActiveSession()
+    if spark is None:
+        b = SparkSession.builder.appName(APP_NAME)
+        for k, v in conf.items():
+            b = b.config(k, v)
+        spark = b.getOrCreate()
+    else:
+        hconf = spark.sparkContext._jsc.hadoopConfiguration()
+        for k, v in conf.items():
+            if k.startswith("spark.hadoop."):
+                hconf.set(k[len("spark.hadoop."):], v)
+            else:
+                try:
+                    spark.conf.set(k, v)
+                except Exception:  # noqa: BLE001 - static confs (extensions, …) are already set
+                    pass
+    _state["connected"] = list(names)
+    _publish(spark)
+    print(f"✅ spark is connected to: {', '.join(names)}")
+    _warn_if_no_executors(spark)
+    return spark
+
+
+def _warn_if_no_executors(spark, wait: int = 15):
+    """A Spark lab is a small standalone cluster: the first running SparkSession takes its executors,
+    and a second one (e.g. in another notebook) waits for them with no error."""
+    try:
+        tracker = spark.sparkContext._jsc.sc().statusTracker()
+        import time
+        deadline = time.time() + wait
+        while time.time() < deadline:
+            if len(tracker.getExecutorInfos()) > 1:  # the driver is always listed
+                return
+            time.sleep(1)
+        print("⚠️ No executors have joined this session yet. The lab runs one Spark application at a time – "
+              "if another notebook has a running kernel with Spark, shut that kernel down "
+              "(Kernel ▸ Shut Down Kernel) and queries here will start.")
+    except Exception:  # noqa: BLE001 - only a hint
+        pass
+
+
+def _publish(spark):
+    """Make `spark` available in the notebook even when connected from the picker's button."""
+    try:
+        get_ipython().user_ns["spark"] = spark  # noqa: F821 - defined inside IPython
+    except NameError:
+        pass
+
+
+def picker():
+    """Checkboxes for your catalogs and a Connect button (needs ipywidgets)."""
+    names = catalogs()
+    preset = [c for c in os.environ.get("WXD_CATALOGS", "").split(",") if c in names]
+    try:
+        import ipywidgets as w
+        from IPython.display import display
+    except ImportError:
+        print("Catalogs you can access:\n  " + "\n  ".join(names) +
+              '\n\nConnect with:  spark = wxd.connect("<catalog>", …)')
+        return None
+    boxes = [w.Checkbox(value=n in preset or n in _state["connected"], description=n, indent=False)
+             for n in names]
+    button = w.Button(description="Connect", button_style="primary", icon="plug")
+    out = w.Output()
+
+    def on_click(_):
+        chosen = [b.description for b in boxes if b.value]
+        with out:
+            out.clear_output()
+            if not chosen:
+                print("Tick at least one catalog.")
+                return
+            connect(*chosen)
+            print("Use `spark` in the next cell.")
+
+    button.on_click(on_click)
+    display(w.VBox([w.HTML("<b>watsonx.data catalogs</b>"), *boxes, button, out]))
+    return None
+
+
+def status():
+    """Which catalogs the session uses and who is signed in."""
+    _token()
+    return {"user": _state["claims"].get("email") or _state["claims"].get("sub"),
+            "instance": os.environ.get("WXD_INSTANCE_CRN"), "catalogs": _state["connected"]}

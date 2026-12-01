@@ -67,8 +67,22 @@ Optional env vars to prefill the sidebar: `WXD_INSTANCE_CRN`, `WXD_BASE_URL`.
 and click *Start JupyterLab*. The app (`wxd_lab.py`) does what IBM's watsonx.data VS Code extension does:
 it opens the lab's WebSocket gateway (Bearer token from `/v3/auth/authenticate` + `AuthInstanceId`),
 logs in over SSH as `spark` (password = your API key unless you enter another), starts JupyterLab
-inside the lab with a config that allows embedding, uploads `wxd_quickstart.ipynb` (SparkSession with
-the checked catalogs), forwards it to `localhost` and embeds it. This needs the browser to reach the app
+inside the lab with a config that allows embedding, installs a **watsonx.data Spark** Jupyter kernel,
+uploads `wxd_quickstart.ipynb`, forwards it to `localhost` and embeds it.
+
+In a notebook on the *watsonx.data Spark* kernel, `wxd` is preloaded (`wxd_kernel.py` + `wxd_conf.py`, copied to
+`~/.wxd` in the lab):
+
+```python
+wxd.catalogs()                        # catalogs you can access, live from watsonx.data
+spark = wxd.connect("iceberg_demo")   # SparkSession with those catalogs (call again to add more)
+wxd.connect()                         # checkboxes to pick catalogs (your checked ones are pre-ticked)
+```
+
+Catalog access uses the same Spark conf as jobs (no engine association). The API key comes from
+JupyterLab's environment (`WXD_API_KEY`, set by the app at start, never written to disk); without it the
+kernel asks for it once. A Spark lab is a small standalone cluster: the first running SparkSession takes its
+executors, so shut down other notebooks' kernels if queries wait for resources. This needs the browser to reach the app
 host on `localhost`, i.e. run the app on your own machine. If JupyterLab isn't in the lab image, the app
 tries `pip install --user jupyterlab` in the lab.
 
@@ -134,6 +148,8 @@ Under **Catalog / metastore settings** you can:
 - `wxd_client.py` — small watsonx.data REST client plus a Spark conf builder for catalogs
 - `wxd_sql.py` — SQL execution via Presto or a Spark query server
 - `wxd_storage.py` — inline code encoding, plus uploads to the code bucket (HMAC or IAM)
-- `wxd_lab.py` — Spark lab gateway (WebSocket⇄SSH), JupyterLab launch, port forward
+- `wxd_lab.py` — Spark lab gateway (WebSocket⇄SSH), JupyterLab launch, kernel install, port forward
+- `wxd_conf.py` — Spark conf for catalog + bucket access (shared by the app and the lab kernel)
+- `wxd_kernel.py` — the `wxd` helper loaded by the watsonx.data Spark kernel
 - `runner.py` — upload once; runs editor code passed inline in the job request
 - `sample_job.py` — example PySpark job that uses the injected catalog
