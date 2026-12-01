@@ -221,7 +221,8 @@ class LabsHandler(_Base):
     @handler
     def get(self):
         engine = self.get_query_argument("engine")
-        return {"labs": [_lab(x) for x in self.client().list_labs(engine)]}
+        # watsonx.data keeps deleted labs in the list for a while
+        return {"labs": [_lab(x) for x in self.client().list_labs(engine) if L.lab_state(x) != "deleted"]}
 
     @handler
     def post(self):
