@@ -146,7 +146,14 @@ def connect(*names: str):
         b = SparkSession.builder.appName(APP_NAME)
         for k, v in conf.items():
             b = b.config(k, v)
-        spark = b.getOrCreate()
+        try:
+            spark = b.getOrCreate()
+        except Exception as e:  # noqa: BLE001
+            log, tail = _kernel_log_tail()
+            if tail:  # the JVM's own error is in the kernel log, not in PySpark's message
+                raise RuntimeError(f"Spark could not start in the lab: {e}\n\n"
+                                   f"--- end of the Spark log ({log}) ---\n{tail}") from e
+            raise
         # stop Spark when the kernel shuts down, or the driver can outlive it and keep the lab's executors
         import atexit
         atexit.register(spark.stop)
@@ -166,6 +173,20 @@ def connect(*names: str):
     if not _state.get("quiet"):
         _warn_if_no_executors(spark)
     return spark
+
+
+def _kernel_log_tail(lines: int = 40) -> tuple[str, str]:
+    """(path, last lines) of this kernel's log. Kernels started by the jupyterlab-wxd sidebar write the Spark
+    JVM's console output there (~/.wxd/run/kernel-<id>.log, next to the connection file)."""
+    try:
+        from ipykernel import get_connection_file
+
+        path = os.path.splitext(get_connection_file())[0] + ".log"
+        with open(path, encoding="utf-8", errors="replace") as f:
+            keep = [x for x in f.readlines() if "Merge Aggregate rule" not in x]
+        return path, "".join(keep[-lines:])
+    except Exception:  # noqa: BLE001 - other kernels have no such log
+        return "", ""
 
 
 def _lab_driver_port() -> int | None:
