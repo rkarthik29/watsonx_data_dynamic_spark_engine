@@ -17,6 +17,7 @@ stops that kernel in the lab.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import secrets
@@ -30,6 +31,18 @@ from typing import Callable
 import wxd_client as wc
 
 from . import labsession as L
+
+class _QuietRefusedChannels(logging.Filter):
+    """ZMQ reconnects on its own, so while a kernel in the lab is starting or has just exited, port forwards are
+    refused for a moment; paramiko logs each as 'Secsh channel N open FAILED: … connection refused'. Expected –
+    don't print it. Other paramiko messages still show."""
+
+    def filter(self, record):
+        msg = record.getMessage()
+        return not ("open FAILED" in msg and "refused" in msg)
+
+
+logging.getLogger("paramiko.transport").addFilter(_QuietRefusedChannels())
 
 CHANNELS = ("shell_port", "iopub_port", "stdin_port", "control_port", "hb_port")
 HEARTBEAT = 20  # seconds between heartbeats (and kernel liveness checks)

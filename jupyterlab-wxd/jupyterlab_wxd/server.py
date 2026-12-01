@@ -441,4 +441,6 @@ def setup(server_app):
                 log.warning("wxd: could not refresh lab kernels: %s", e)
 
     tornado.ioloop.PeriodicCallback(periodic_sync, SPEC_SYNC_SECONDS * 1000).start()
+    # Ctrl+C: stop the lab kernels and close their port forwards (the lab's watchdog covers a hard kill)
+    atexit.register(H.stop_all, "Jupyter server stopped")
     log.info("watsonx.data sidebar API at %s", base)
