@@ -70,7 +70,11 @@ logs in over SSH as `spark` (password = your API key unless you enter another), 
 inside the lab with a config that allows embedding, installs a **watsonx.data Spark** Jupyter kernel,
 uploads `wxd_quickstart.ipynb`, forwards it to `localhost` and embeds it.
 
-In a notebook on the *watsonx.data Spark* kernel, `wxd` is preloaded (`wxd_kernel.py` + `wxd_conf.py`, copied to
+**Kernels.** The kernel dropdown / launcher lists *watsonx.data Spark · &lt;catalog&gt;* for each catalog (plus
+*· all catalogs*): pick one and `spark` is ready for that catalog – it starts on first use, so opening a notebook
+doesn't take the lab's executors. *watsonx.data Spark (pick catalogs)* lets you choose in the notebook.
+
+In a notebook on any *watsonx.data Spark* kernel, `wxd` is preloaded (`wxd_kernel.py` + `wxd_conf.py`, copied to
 `~/.wxd` in the lab):
 
 ```python

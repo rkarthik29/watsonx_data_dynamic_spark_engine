@@ -1552,7 +1552,7 @@ def start_jupyter(eid: str, lab: dict, password: str):
             st.write("Checking for JupyterLab in the lab…")
             launcher = sess.ensure_jupyter()
             st.write(f"Installing the **{wxd_lab.KERNEL_DISPLAY_NAME}** kernel…")
-            sess.install_kernel()
+            sess.install_kernel([wxd.catalog_name(c) for c in catalogs])
             st.write(f"Starting JupyterLab (`{launcher}`)…")
             # passed to JupyterLab's environment (inherited by its kernels), never written to disk
             sess.start_jupyter(launcher, env={
@@ -1665,8 +1665,8 @@ with tab_nb:
             else:
                 st.markdown("##### Start JupyterLab")
                 st.caption("Opens watsonx.data's gateway to the lab, starts JupyterLab inside it and embeds it "
-                           "here, with a **watsonx.data Spark** kernel: in a notebook, `wxd.connect()` lets you pick catalogs "
-                           "(your checked ones are pre-ticked) and gives you `spark`. Your API key is passed to "
+                           "here, with **watsonx.data Spark** kernels: pick *watsonx.data Spark · <catalog>* in the launcher and "
+                           "`spark` is ready for that catalog, or *(pick catalogs)* to choose with checkboxes. Your API key is passed to "
                            "JupyterLab's environment, not written to disk; without it the kernel asks for it. "
                            "Works when this app runs on your machine (the page is served from localhost).")
                 pw = st.text_input("Lab SSH password", type="password", key="lab_pw",

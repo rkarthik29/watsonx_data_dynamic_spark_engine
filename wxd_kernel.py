@@ -128,12 +128,15 @@ def _import_pyspark():
 
 
 def connect(*names: str):
-    """SparkSession with the given catalogs. With no names, shows checkboxes to pick them.
+    """SparkSession with the given catalogs ("*" = all you can access). With no names, shows
+    checkboxes to pick them.
 
     Calling it again adds catalogs to the running session (Spark loads a catalog on first use);
     restart the kernel to drop one."""
     if not names:
         return picker()
+    if "*" in names:
+        names = tuple(catalogs())
     names = tuple(dict.fromkeys(_state["connected"] + list(names)))
     conf = conf_for(names)
     SparkSession = _import_pyspark()
@@ -143,6 +146,9 @@ def connect(*names: str):
         for k, v in conf.items():
             b = b.config(k, v)
         spark = b.getOrCreate()
+        # stop Spark when the kernel shuts down, or the driver can outlive it and keep the lab's executors
+        import atexit
+        atexit.register(spark.stop)
     else:
         hconf = spark.sparkContext._jsc.hadoopConfiguration()
         for k, v in conf.items():
@@ -222,3 +228,32 @@ def status():
     _token()
     return {"user": _state["claims"].get("email") or _state["claims"].get("sub"),
             "instance": os.environ.get("WXD_INSTANCE_CRN"), "catalogs": _state["connected"]}
+
+
+class LazySpark:
+    """Stand-in for `spark` in the per-catalog kernels: the SparkSession is created on first use, so
+    opening a notebook doesn't take the lab's executors. After that, `spark` is the real session."""
+
+    def __init__(self, names: tuple[str, ...]):
+        self._names, self._session = names, None
+
+    def _get(self):
+        if self._session is None:
+            self._session = connect(*self._names)
+        return self._session
+
+    def __getattr__(self, attr):
+        if attr.startswith("_"):  # IPython display/completion probes must not start Spark
+            raise AttributeError(attr)
+        return getattr(self._get(), attr)
+
+    def __repr__(self):
+        cats = "all catalogs" if self._names == ("*",) else ", ".join(self._names)
+        return f"<spark: SparkSession for {cats} – starts on first use>"
+
+
+def autostart():
+    """Run by the kernel's IPython startup file: define `spark` for the kernel's catalogs."""
+    names = tuple(c for c in os.environ.get("WXD_CONNECT", "").split(",") if c)
+    if names:
+        _publish(LazySpark(names))

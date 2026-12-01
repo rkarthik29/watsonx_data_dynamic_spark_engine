@@ -444,9 +444,11 @@ class LabSession:
             raise RuntimeError(f"JupyterLab is not installed in the lab and pip install failed:\n{out[-2000:]}")
         return "python3 -m jupyterlab"
 
-    def install_kernel(self) -> str:
-        """Install the "watsonx.data Spark" kernel: wxd_kernel.py + wxd_conf.py in ~/.wxd, an IPython
-        startup file that imports it as `wxd`, and a kernelspec. Returns the kernel's python."""
+    def install_kernel(self, catalogs: list[str] = ()) -> str:
+        """Install the "watsonx.data Spark" kernels: wxd_kernel.py + wxd_conf.py in ~/.wxd, an IPython
+        startup file that imports it as `wxd`, and kernelspecs – one where you pick catalogs, one per
+        catalog and one for all catalogs, where `spark` is ready (it starts on first use).
+        Returns the kernel's python."""
         rc, out = self.run('python3 -c "import ipykernel, sys; print(sys.executable)"', timeout=30)
         if rc != 0:
             self._note("ipykernel not found – installing with pip…")
@@ -466,15 +468,17 @@ class LabSession:
                 self.write_file(f"{home}/.wxd/{name}", f.read())
         self.write_file(f"{home}/.wxd/ipython/profile_default/startup/00-wxd.py",
                         "import os, sys\nsys.path.insert(0, os.path.expanduser('~/.wxd'))\n"
-                        "import wxd_kernel as wxd  # noqa: E402\n")
-        spec = {
-            "argv": [python, "-m", "ipykernel_launcher", "-f", "{connection_file}"],
-            "display_name": KERNEL_DISPLAY_NAME,
-            "language": "python",
-            "env": {"IPYTHONDIR": f"{home}/.wxd/ipython"},
-            "metadata": {"debugger": True},
-        }
-        self.write_file(f"{home}/.local/share/jupyter/kernels/{KERNEL_NAME}/kernel.json", json.dumps(spec, indent=1))
+                        "import wxd_kernel as wxd  # noqa: E402\n"
+                        "wxd.autostart()\n")
+        kdir = f"{home}/.local/share/jupyter/kernels"
+        self.run(f"rm -rf {kdir}/{KERNEL_NAME}-*", timeout=30)  # catalogs may have changed
+        for name, title, connect in kernel_specs(catalogs):
+            env = {"IPYTHONDIR": f"{home}/.wxd/ipython"}
+            if connect:
+                env["WXD_CONNECT"] = connect
+            spec = {"argv": [python, "-m", "ipykernel_launcher", "-f", "{connection_file}"],
+                    "display_name": title, "language": "python", "env": env, "metadata": {"debugger": True}}
+            self.write_file(f"{kdir}/{name}/kernel.json", json.dumps(spec, indent=1))
         return python
 
     def home(self) -> str:
@@ -551,11 +555,25 @@ class LabSession:
                 pass
 
 
+def kernel_specs(catalogs) -> list[tuple[str, str, str]]:
+    """(kernel name, display name, WXD_CONNECT) for the picker kernel, each catalog and all catalogs."""
+    import re
+
+    specs = [(KERNEL_NAME, f"{KERNEL_DISPLAY_NAME} (pick catalogs)", "")]
+    for c in catalogs:
+        slug = re.sub(r"[^a-z0-9._-]+", "-", c.lower()).strip("-") or "catalog"
+        specs.append((f"{KERNEL_NAME}-{slug}", f"{KERNEL_DISPLAY_NAME} · {c}", c))
+    if len(catalogs) > 1:
+        specs.append((f"{KERNEL_NAME}-all", f"{KERNEL_DISPLAY_NAME} · all catalogs", "*"))
+    return specs
+
+
 # =========================================================== starter notebook
 def quickstart_notebook(catalogs: list[str]) -> dict:
     """Starter notebook on the "watsonx.data Spark" kernel."""
     first = catalogs[0] if catalogs else "<catalog>"
     pick = f"spark = wxd.connect({', '.join(repr(c) for c in catalogs)})" if catalogs else "wxd.connect()"
+    name, title, _ = kernel_specs(catalogs)[1] if len(catalogs) == 1 else kernel_specs([])[0]
     cells = [
         ("markdown",
          "# watsonx.data Spark lab\n"
@@ -565,14 +583,15 @@ def quickstart_notebook(catalogs: list[str]) -> dict:
          "- `spark = wxd.connect(\"cat_a\", \"cat_b\")` – connect (call again to add catalogs)\n"
          "- `wxd.connect()` – pick catalogs with checkboxes\n"
          "- `wxd.status()` – who you are and what is connected\n\n"
-         "New notebooks: choose the *watsonx.data Spark* kernel in the launcher."),
+         "**New notebooks:** pick a *watsonx.data Spark · &lt;catalog&gt;* kernel in the launcher and `spark` is "
+         "ready (it starts on first use), or *(pick catalogs)* to choose them in the notebook."),
         ("code", "wxd.catalogs()"),
-        ("code", pick),
+        ("code", "spark" if len(catalogs) == 1 else pick),
         ("code", f"spark.sql('SHOW NAMESPACES IN {first}').show(truncate=False)"),
     ]
     return {
         "nbformat": 4, "nbformat_minor": 5,
-        "metadata": {"kernelspec": {"name": KERNEL_NAME, "display_name": KERNEL_DISPLAY_NAME, "language": "python"}},
+        "metadata": {"kernelspec": {"name": name, "display_name": title, "language": "python"}},
         "cells": [
             {"cell_type": t, "metadata": {}, "source": src,
              **({"outputs": [], "execution_count": None} if t == "code" else {})}
