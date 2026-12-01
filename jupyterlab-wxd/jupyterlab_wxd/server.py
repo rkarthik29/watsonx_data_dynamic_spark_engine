@@ -1,7 +1,8 @@
 """REST endpoints for the watsonx.data sidebar, under <base_url>/wxd/api/.
 
 The browser can't call IBM Cloud directly (CORS), so the Jupyter server does it. The connection (API
-key + CRN) lives in this server's memory only – nothing is written to disk.
+key + CRN) lives in this server's memory; with "Remember" ticked it is also saved, for your user only, in
+~/.wxd/connections.json (see saved.py).
 
 While connected, every running Spark lab gets a kernelspec "watsonx.data Spark · <lab> (<engine>)" (kept
 in sync every 30 s), so it can be picked in the launcher or the kernel menu. Those kernels run in the lab
@@ -24,6 +25,7 @@ import wxd_client as wc
 
 from . import hub as H
 from . import labsession as L
+from . import saved
 
 STATE: dict = {"client": None, "user": None, "catalogs": [], "engines": [], "lab": None,
                "default_catalogs": [], "lab_kernels": {}}
@@ -124,11 +126,18 @@ class StateHandler(_Base):
 class ConnectHandler(_Base):
     @handler
     def post(self):
+        """Connect with {api_key, crn, base_url?, remember?, name?} or a saved connection {saved: name}."""
         b = self.body()
-        key, crn = (b.get("api_key") or "").strip(), (b.get("crn") or "").strip()
+        if b.get("saved"):
+            conn = saved.get(b["saved"])
+            if not conn:
+                raise RuntimeError(f"No saved connection named {b['saved']!r}.")
+            key, crn, base = conn.get("api_key", ""), conn.get("crn", ""), conn.get("base_url", "")
+        else:
+            key, crn = (b.get("api_key") or "").strip(), (b.get("crn") or "").strip()
+            base = (b.get("base_url") or "").strip().rstrip("/")
         if not key or not crn:
             raise RuntimeError("Enter both the API key and the instance CRN.")
-        base = (b.get("base_url") or "").strip().rstrip("/")
         if not base:
             region = wc.region_from_crn(crn)
             if not region:
@@ -139,10 +148,29 @@ class ConnectHandler(_Base):
         catalogs = sorted(wc.catalog_name(c) for c in client.list_catalogs())
         engines = [_engine(e) for e in client.list_spark_engines()]
         H.stop_all("connected to another instance")
-        STATE.update(client=client, user=client.identity().get("email"), catalogs=catalogs, engines=engines,
-                     lab=None, default_catalogs=[])
+        user = client.identity().get("email")
+        STATE.update(client=client, user=user, catalogs=catalogs, engines=engines, lab=None, default_catalogs=[])
+        if b.get("saved"):
+            saved.touch(b["saved"])
+        elif b.get("remember"):
+            name = (b.get("name") or "").strip() or f"{user or 'watsonx.data'} · {wc.region_from_crn(crn) or base}"
+            saved.save(name, key, crn, base)
         sync_lab_specs(self.log)
         return _public_state()
+
+
+class SavedHandler(_Base):
+    @handler
+    def get(self):
+        return saved.public()
+
+    @handler
+    def post(self):
+        """{forget: name} removes a saved connection."""
+        name = self.body().get("forget")
+        if name:
+            saved.forget(name)
+        return saved.public()
 
 
 class DisconnectHandler(_Base):
@@ -382,7 +410,7 @@ def setup(server_app):
               ("refresh", RefreshHandler), ("labs", LabsHandler), ("use", UseHandler),
               ("engine_options", EngineOptionsHandler), ("engines", EnginesHandler),
               ("capacities", CapacitiesHandler), ("lab_options", LabOptionsHandler),
-              ("catalogs", CatalogsHandler)]
+              ("catalogs", CatalogsHandler), ("saved", SavedHandler)]
     web_app.add_handlers(".*$", [(url_path_join(base, p), h) for p, h in routes])
     log = server_app.log
 

@@ -28,7 +28,7 @@
     "extension": true,
     "outputDir": "labextension",
     "_build": {
-      "load": "static/remoteEntry.6901d942ce38e474.js",
+      "load": "static/remoteEntry.692d8436cc57d0f3.js",
       "extension": "./extension",
       "style": "./style"
     }

@@ -360,6 +360,7 @@ class WxdPanel extends Widget {
       const off = el('button', { className: 'wxd-link', title: 'Forget the API key on this server' }, 'Disconnect');
       off.onclick = () => this.instCall('', async () => {
         this.inst = await api<Instance>('disconnect', {});
+        this.saved = null;
         this.labs = null;
         this.picked = null;
       });
@@ -377,28 +378,76 @@ class WxdPanel extends Widget {
     n.replaceChildren(...nodes);
   }
 
+  private saved: { last: string | null; items: { name: string; crn: string }[] } | null = null;
+
+  private async loadSaved() {
+    try {
+      this.saved = await api('saved');
+    } catch {
+      this.saved = { last: null, items: [] };
+    }
+    this.paintInstance();
+  }
+
   private connectForm(): Node[] {
+    if (this.saved === null) {
+      void this.loadSaved();
+    }
+    const nodes: Node[] = [];
+    const items = this.saved?.items ?? [];
+    if (items.length) {
+      const sel = el('select', {}, ...items.map(c => el('option', {
+        value: c.name, selected: c.name === this.saved!.last, title: c.crn
+      }, c.name)));
+      const go = el('button', { className: 'wxd-primary', disabled: !!this.instBusy }, 'Connect');
+      go.onclick = () => void this.instCall(`Connecting to ${sel.value}…`, async () => {
+        this.inst = await api<Instance>('connect', { saved: sel.value });
+      });
+      const forget = el('button', { title: 'Delete this saved connection (and its key) from this computer' }, 'Forget');
+      forget.onclick = async () => {
+        this.saved = await api('saved', { forget: sel.value });
+        this.paintInstance();
+      };
+      nodes.push(el('label', { className: 'wxd-field' }, 'Saved connections', sel),
+                 el('div', { className: 'wxd-row' }, go, forget));
+    }
     const key = el('input', { type: 'password', placeholder: 'IBM Cloud API key', autocomplete: 'off' });
     const crn = el('input', { type: 'text', placeholder: 'crn:v1:bluemix:public:lakehouse:<region>:a/…::' });
     const base = el('input', { type: 'text', placeholder: 'Base URL (optional – from the CRN’s region)' });
-    const go = el('button', { className: 'wxd-primary', disabled: !!this.instBusy }, 'Connect');
+    const name = el('input', { type: 'text', placeholder: 'Name (optional – default: your email · region)' });
+    const remember = el('input', { type: 'checkbox', checked: true });
+    const go = el('button', { className: items.length ? '' : 'wxd-primary', disabled: !!this.instBusy }, 'Connect');
     go.onclick = () => {
       if (!key.value.trim() || !crn.value.trim()) {
         this.instMsg = { cls: 'wxd-warn', text: 'Enter the API key and the instance CRN.' };
         return this.paintInstance();
       }
       void this.instCall('Connecting…', async () => {
-        this.inst = await api<Instance>('connect', { api_key: key.value.trim(), crn: crn.value.trim(),
-                                                    base_url: base.value.trim() });
+        this.inst = await api<Instance>('connect', {
+          api_key: key.value.trim(), crn: crn.value.trim(), base_url: base.value.trim(),
+          remember: remember.checked, name: name.value.trim()
+        });
+        this.saved = null; // reload the list next time
       });
     };
-    return [
-      el('p', {}, 'Connect to a watsonx.data instance. The key stays in this Jupyter server’s memory.'),
+    const form = [
       el('label', { className: 'wxd-field' }, 'API key', key),
       el('label', { className: 'wxd-field' }, 'Instance CRN', crn),
-      el('details', {}, el('summary', {}, 'More'), el('label', { className: 'wxd-field' }, 'Base URL', base)),
+      el('label', {}, remember, 'Remember on this computer'),
+      el('details', {}, el('summary', {}, 'More'),
+        el('label', { className: 'wxd-field' }, 'Name', name),
+        el('label', { className: 'wxd-field' }, 'Base URL', base)),
+      el('p', { className: 'wxd-sub' }, 'Remembered connections are kept in ~/.wxd/connections.json, ' +
+        'readable only by your user; the key never reaches the browser.'),
       el('div', { className: 'wxd-row' }, go)
     ];
+    if (items.length) {
+      const more = el('details', {}, el('summary', {}, 'Add another connection'), ...form);
+      nodes.push(more);
+    } else {
+      nodes.push(el('p', {}, 'Connect to a watsonx.data instance.'), ...form);
+    }
+    return nodes;
   }
 
   private labSummary(lk: LabKernel): Node[] {

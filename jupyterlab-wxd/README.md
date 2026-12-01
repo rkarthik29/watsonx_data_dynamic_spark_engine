@@ -10,7 +10,11 @@ jupyter lab
 ```
 
 1. Click the database icon in the left bar.
-2. Enter the API key and instance CRN → **Connect** (the base URL comes from the CRN's region).
+2. Enter the API key and instance CRN → **Connect** (the base URL comes from the CRN's region). With
+   **Remember on this computer** (on by default) the connection is saved in `~/.wxd/connections.json` – folder
+   and file readable only by your user, key in plain text there, never sent to the browser – and next time you
+   pick it under *Saved connections* and click **Connect**. **Forget** deletes it from the file
+   (`WXD_CONNECTIONS_FILE` sets another location).
 3. Pick a Spark engine and a running Spark lab (or create one), tick catalogs.
    - **➕ Create a new engine…** in the engine list: name, Spark version, home storage and capacity –
      *on-demand* (node flavour + cores/memory limit) or *dedicated* (flavour + min/max nodes, with the RU cost).
@@ -44,9 +48,8 @@ JupyterLab (browser) ──/wxd/api──▶ Jupyter server extension ──REST
 ```
 
 - The server extension makes the IBM Cloud calls (browsers can't, because of CORS). The connection lives in
-  the Jupyter server's memory; launching Spark puts the lab and credentials in the server's environment,
-  which the lab kernels inherit. Nothing is written to disk locally. In the lab the key is only in the
-  kernel's environment.
+  the Jupyter server's memory (and in `~/.wxd/connections.json` if remembered). In the lab the key is only in
+  the kernel's environment.
 - **One connection per lab.** watsonx.data's lab gateway keeps only the newest connection to a lab alive (an
   older one stops carrying data about 30 s after another opens). So the Jupyter server holds one connection per
   lab (`hub.py`) and every kernel on that lab goes through it; it reconnects if the connection drops (kernels
