@@ -32,6 +32,9 @@ def _message(e: Exception) -> str:
         detail = (body.get("errorMessage") or body.get("message") or body.get("errors") or body) \
             if isinstance(body, dict) else body
         text += f": {json.dumps(detail)[:400] if not isinstance(detail, str) else detail[:400]}"
+    if getattr(e, "status", None) in (401, 403):
+        text = ("You don't have permission for this on the watsonx.data instance (HTTP "
+                f"{e.status}) – ask an administrator for access. Details: {text}")
     key = STATE["client"].api_key if STATE["client"] else None
     return text.replace(key, "***") if key else text
 
@@ -42,6 +45,25 @@ def _engine(e: dict) -> dict:
 
 def _lab(lab: dict) -> dict:
     return {"id": L.lab_id(lab), "name": L.lab_name(lab), "state": L.lab_state(lab)}
+
+
+def _capacity(b: dict) -> dict:
+    """Validate a capacity from the sidebar: on-demand (flavor, cores, memory) or dedicated
+    (name, flavor, min_nodes, max_nodes)."""
+    kind = b.get("type")
+    flavor = (b.get("flavor") or "").strip()
+    if kind == "ondemand":
+        cores, memory = int(b.get("cores") or 0), int(b.get("memory") or 0)
+        if cores < 1 or memory < 1:
+            raise RuntimeError("Enter the cores and memory for the on-demand limit.")
+        return {"type": "ondemand", "flavor": flavor, "cores": cores, "memory": memory}
+    if kind == "dedicated":
+        mn, mx = int(b.get("min_nodes") or 0), int(b.get("max_nodes") or 0)
+        if not flavor or mn < 1 or mx < mn:
+            raise RuntimeError("Dedicated capacity needs a flavour and 1 ≤ minimum ≤ maximum nodes.")
+        return {"type": "dedicated", "name": (b.get("name") or "").strip(), "flavor": flavor,
+                "min_nodes": mn, "max_nodes": mx}
+    raise RuntimeError("Capacity type must be on-demand or dedicated.")
 
 
 def _public_state() -> dict:
@@ -161,6 +183,60 @@ class LabsHandler(_Base):
         return {"id": res.get("cluster_id") or res.get("id")}
 
 
+class EngineOptionsHandler(_Base):
+    @handler
+    def get(self):
+        """Choices for a new engine: registered storage (engine home) and capacity flavours."""
+        c = self.client()
+        try:
+            allowed = c.list_flavors() or None
+        except Exception:  # noqa: BLE001 - not every instance offers the list
+            allowed = None
+        return {"storage": [n for n in (wc.storage_name(x) for x in c.list_storage()) if n],
+                "node_flavors": wc.NODE_FLAVORS,
+                "dedicated_flavors": {f: wc.DEDICATED_FLAVORS.get(f) for f in (allowed or wc.DEDICATED_FLAVORS)}}
+
+
+class EnginesHandler(_Base):
+    @handler
+    def post(self):
+        """Create a Spark engine, then apply its capacity (watsonx.data ignores capacity at create time).
+        Needs permission to create engines on the instance – the sidebar confirms first."""
+        b, c = self.body(), self.client()
+        name, home = (b.get("name") or "").strip(), (b.get("home") or "").strip()
+        if not name or not home:
+            raise RuntimeError("Enter an engine name and pick its home storage.")
+        capacity = _capacity(b.get("capacity") or {})
+        res = c.create_spark_engine(wc.engine_payload(name, b.get("version") or "3.5", home,
+                                                      owner=(STATE["user"] or "").split("@")[0]))
+        eid = wc.engine_id(res) if isinstance(res, dict) else None
+        message, cap_error = "Engine requested – it takes a few minutes to start.", None
+        if eid and eid != "?":
+            try:
+                message = f"Engine {eid} requested; " + wc.apply_capacity(c, eid, capacity) + "."
+            except Exception as e:  # noqa: BLE001 - the engine exists; capacity can be retried
+                cap_error = f"The engine was created, but its capacity could not be applied: {_message(e)}"
+        STATE["engines"] = [_engine(e) for e in c.list_spark_engines()]
+        return {**_public_state(), "new_engine": eid, "message": message, "capacity_error": cap_error}
+
+
+class CapacitiesHandler(_Base):
+    @handler
+    def get(self):
+        engine = self.get_query_argument("engine")
+        return {"capacities": [wc.capacity_summary(x) for x in self.client().list_capacities(engine)]}
+
+    @handler
+    def post(self):
+        """Update the engine's on-demand limit or add a dedicated capacity."""
+        b, c = self.body(), self.client()
+        if not b.get("engine"):
+            raise RuntimeError("Pick an engine.")
+        message = wc.apply_capacity(c, b["engine"], _capacity(b.get("capacity") or {}))
+        return {"message": message,
+                "capacities": [wc.capacity_summary(x) for x in c.list_capacities(b["engine"])]}
+
+
 class UseHandler(_Base):
     @handler
     def post(self):
@@ -218,7 +294,9 @@ def setup(server_app):
     web_app = server_app.web_app
     base = url_path_join(web_app.settings["base_url"], "wxd", "api")
     routes = [("state", StateHandler), ("connect", ConnectHandler), ("disconnect", DisconnectHandler),
-              ("refresh", RefreshHandler), ("labs", LabsHandler), ("use", UseHandler)]
+              ("refresh", RefreshHandler), ("labs", LabsHandler), ("use", UseHandler),
+              ("engine_options", EngineOptionsHandler), ("engines", EnginesHandler),
+              ("capacities", CapacitiesHandler)]
     web_app.add_handlers(".*$", [(url_path_join(base, p), h) for p, h in routes])
     try:
         install_kernelspec(server_app.log)

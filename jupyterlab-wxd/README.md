@@ -12,6 +12,12 @@ jupyter lab
 1. Click the database icon in the left bar.
 2. Enter the API key and instance CRN → **Connect** (the base URL comes from the CRN's region).
 3. Pick a Spark engine and a running Spark lab (or create one), tick catalogs.
+   - **➕ Create a new engine…** in the engine list: name, Spark version, home storage and capacity –
+     *on-demand* (node flavour + cores/memory limit) or *dedicated* (flavour + min/max nodes, with the RU cost).
+     watsonx.data ignores capacity at create time, so it is applied right after the engine is created.
+   - **Capacity** next to the engine: see its capacities, change the on-demand limit or add dedicated capacity.
+   - Both need the matching permissions on the instance; without them watsonx.data's 401/403 is shown in the
+     sidebar. Creating anything asks for a confirmation tick first.
 4. **Launch Spark for this notebook** – the notebook switches to the *watsonx.data Spark (lab)* kernel.
    `spark` is ready for those catalogs and starts on first use; `wxd.catalogs()`, `wxd.connect(...)` work as
    in the lab. The sidebar's *Notebook* section adds catalogs later.

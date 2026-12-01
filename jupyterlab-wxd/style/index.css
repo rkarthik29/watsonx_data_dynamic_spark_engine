@@ -30,3 +30,7 @@
   padding: 0 2px; flex: none; }
 .wxd-panel .wxd-box { border: 1px solid var(--jp-border-color2); border-radius: 3px; padding: 6px 8px; margin: 6px 0 8px; }
 .wxd-panel .wxd-box .wxd-sub { margin-bottom: 0; }
+.wxd-panel .wxd-inline > .wxd-field { flex: 1; min-width: 0; }
+.wxd-panel .wxd-radio label { margin-right: 12px; color: var(--jp-ui-font-color1); }
+.wxd-panel .wxd-caps { display: flex; flex-direction: column; gap: 4px; margin-bottom: 6px; word-break: break-word; }
+.wxd-panel p.wxd-sub { word-break: normal; overflow-wrap: anywhere; }

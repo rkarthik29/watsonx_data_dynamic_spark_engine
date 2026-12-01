@@ -20,6 +20,7 @@ import { Widget } from '@lumino/widgets';
 const KERNEL_PREFIX = 'wxd-spark'; // kernels installed inside a Spark lab
 const LAB_KERNEL = 'wxd-lab'; // local kernel that runs in a Spark lab (server extension)
 const NEW_LAB = '__new__';
+const NEW_ENGINE = '__new_engine__';
 
 const isWxdKernel = (name: string) => name.startsWith(KERNEL_PREFIX) || name === LAB_KERNEL;
 
@@ -97,6 +98,63 @@ interface Instance {
   lab: { engine: string; engine_name: string; id: string; name: string; catalogs: string[]; root: string } | null;
 }
 
+interface EngineOptions {
+  storage: string[];
+  node_flavors: Record<string, string>;
+  dedicated_flavors: Record<string, number | null>; // flavour -> RUs per node-hour
+}
+
+interface Capacity {
+  id: string;
+  type: string;
+  name: string | null;
+  flavor: string | null;
+  size: string;
+  status: string | null;
+  default: boolean;
+  cores: string | null;
+  memory: string | null;
+}
+
+interface CapacityForm {
+  type: 'ondemand' | 'dedicated';
+  flavor: string;
+  cores: number;
+  memory: number;
+  name: string;
+  dflavor: string;
+  min: number;
+  max: number;
+}
+
+/** (vCPU, GB) from a VPC profile name like mx2.16x128 */
+function shape(flavor: string): [number, number] | null {
+  const m = /^(?:ibm\.)?[a-z]+\d*[a-z]*\.(\d+)x(\d+)/.exec(flavor);
+  return m ? [Number(m[1]), Number(m[2])] : null;
+}
+
+function dedicatedCost(ru: number | null | undefined, min: number, max: number): string {
+  if (ru === null || ru === undefined) {
+    return '';
+  }
+  const lo = ru * min, hi = ru * max;
+  const h = lo === hi ? `${lo}` : `${lo}–${hi}`;
+  const m = lo === hi ? `${Math.round(lo * 730)}` : `${Math.round(lo * 730)}–${Math.round(hi * 730)}`;
+  return `${h} RUs/hour · ${m} RUs/month`;
+}
+
+function numInput(value: number, min: number, onChange: (v: number) => void): HTMLInputElement {
+  const i = el('input', { type: 'number', min: String(min), value: String(value) });
+  i.oninput = () => onChange(Math.max(min, Math.floor(Number(i.value) || min)));
+  return i;
+}
+
+function textInput(value: string, onChange: (v: string) => void, placeholder = ''): HTMLInputElement {
+  const i = el('input', { type: 'text', value, placeholder });
+  i.oninput = () => onChange(i.value);
+  return i;
+}
+
 class ApiError extends Error {
   constructor(public status: number, message: string) {
     super(message);
@@ -147,6 +205,12 @@ class WxdPanel extends Widget {
   private lab = '';
   private picked: Set<string> | null = null;
   private chooseLab = false;
+  private engOpts: EngineOptions | null = null;
+  private engForm: (CapacityForm & { name_: string; version: string; home: string; ok: boolean }) | null = null;
+  private capOpen = false;
+  private caps: Capacity[] | null = null;
+  private capsFor = '';
+  private capForm: CapacityForm & { ok: boolean } | null = null;
   private instNode = el('div', { className: 'wxd-inst' });
   private nbNode = el('div');
 
@@ -322,22 +386,43 @@ class WxdPanel extends Widget {
 
   private launchForm(i: Instance): Node[] {
     const nodes: Node[] = [];
-    if (!i.engines.length) {
-      return [el('p', { className: 'wxd-warn' }, 'No Spark engines on this instance – create one first.')];
+    if (this.engine !== NEW_ENGINE && (!this.engine || !i.engines.some(e => e.id === this.engine))) {
+      this.engine = i.lab?.engine ?? i.engines[0]?.id ?? NEW_ENGINE;
     }
-    if (!this.engine || !i.engines.some(e => e.id === this.engine)) {
-      this.engine = i.lab?.engine ?? i.engines[0].id;
+    const eng = el('select', {},
+      ...i.engines.map(e => el('option', { value: e.id, selected: e.id === this.engine }, `${e.name} (${e.status})`)),
+      el('option', { value: NEW_ENGINE, selected: this.engine === NEW_ENGINE }, '➕ Create a new engine…'));
+    eng.onchange = () => {
+      this.engine = eng.value;
+      this.capOpen = false;
+      if (this.engine !== NEW_ENGINE) {
+        void this.loadLabs(this.engine);
+      }
+      this.paintInstance();
+    };
+    const capBtn = el('button', { title: 'Capacity of this engine', disabled: this.engine === NEW_ENGINE },
+                      this.capOpen ? 'Hide capacity' : 'Capacity');
+    capBtn.onclick = () => {
+      this.capOpen = !this.capOpen;
+      if (this.capOpen) {
+        void this.loadCaps(this.engine);
+      }
+      this.paintInstance();
+    };
+    nodes.push(el('label', { className: 'wxd-field' }, 'Spark engine', el('div', { className: 'wxd-inline' }, eng, capBtn)));
+    if (this.engine === NEW_ENGINE) {
+      if (!i.engines.length) {
+        nodes.push(el('p', { className: 'wxd-sub' }, 'No Spark engines on this instance yet.'));
+      }
+      nodes.push(...this.createEngineForm());
+      return nodes;
+    }
+    if (this.capOpen) {
+      nodes.push(...this.capacityPanel());
     }
     if (this.labsFor !== this.engine) {
       void this.loadLabs(this.engine, i.lab?.id);
     }
-    const eng = el('select', {}, ...i.engines.map(e =>
-      el('option', { value: e.id, selected: e.id === this.engine }, `${e.name} (${e.status})`)));
-    eng.onchange = () => {
-      this.engine = eng.value;
-      void this.loadLabs(this.engine);
-    };
-    nodes.push(el('label', { className: 'wxd-field' }, 'Spark engine', eng));
 
     let lab: Lab | undefined;
     if (this.labs === null) {
@@ -398,6 +483,210 @@ class WxdPanel extends Widget {
     }
     nodes.push(row);
     return nodes;
+  }
+
+  // ------------------------------------------------------------ new engine
+  private capacityFields(f: CapacityForm, opts: EngineOptions, withOndemandFlavor: boolean): Node[] {
+    const nodes: Node[] = [];
+    const repaint = () => this.paintInstance();
+    const kind = el('div', { className: 'wxd-inline wxd-radio' }, ...(['ondemand', 'dedicated'] as const).map(t => {
+      const r = el('input', { type: 'radio', name: 'wxd-cap-type', checked: f.type === t });
+      r.onchange = () => {
+        f.type = t;
+        repaint();
+      };
+      return el('label', {}, r, t === 'ondemand' ? 'On-demand' : 'Dedicated');
+    }));
+    nodes.push(el('div', { className: 'wxd-field' }, 'Capacity', kind));
+    if (f.type === 'ondemand') {
+      if (withOndemandFlavor) {
+        const fl = el('select', {}, ...Object.entries(opts.node_flavors).map(([k, label]) =>
+          el('option', { value: k, selected: k === f.flavor }, label)));
+        fl.onchange = () => {
+          f.flavor = fl.value;
+          const sh = shape(f.flavor);
+          if (sh) {
+            f.memory = f.cores * Math.max(1, Math.floor(sh[1] / sh[0]));
+          }
+          repaint();
+        };
+        nodes.push(el('label', { className: 'wxd-field' }, 'Node flavour', fl));
+      }
+      nodes.push(el('div', { className: 'wxd-inline' },
+        el('label', { className: 'wxd-field' }, 'Cores (limit)', numInput(f.cores, 1, v => (f.cores = v))),
+        el('label', { className: 'wxd-field' }, 'Memory GB', numInput(f.memory, 1, v => (f.memory = v)))));
+      nodes.push(el('p', { className: 'wxd-sub' },
+        'On-demand: compute is provisioned per application, up to this limit, and used only while it runs.'));
+    } else {
+      const flavors = Object.keys(opts.dedicated_flavors);
+      if (!flavors.includes(f.dflavor)) {
+        f.dflavor = flavors[0] ?? '';
+      }
+      const fl = el('select', {}, ...flavors.map(k => {
+        const ru = opts.dedicated_flavors[k];
+        return el('option', { value: k, selected: k === f.dflavor }, ru ? `${k} (${ru} RUs/hour)` : k);
+      }));
+      const cost = el('p', { className: 'wxd-sub' });
+      const showCost = () => {
+        const c = dedicatedCost(opts.dedicated_flavors[f.dflavor], f.min, f.max);
+        const sh = shape(f.dflavor);
+        cost.textContent = [sh ? `${f.min * sh[0]}–${f.max * sh[0]} cores` : '', c,
+                            'reserved for this engine and billed while it exists'].filter(Boolean).join(' · ');
+      };
+      fl.onchange = () => {
+        f.dflavor = fl.value;
+        showCost();
+      };
+      const min = numInput(f.min, 1, v => {
+        f.min = v;
+        showCost();
+      });
+      const max = numInput(f.max, 1, v => {
+        f.max = v;
+        showCost();
+      });
+      showCost();
+      nodes.push(el('label', { className: 'wxd-field' }, 'Capacity name', textInput(f.name, v => (f.name = v))),
+                 el('label', { className: 'wxd-field' }, 'Flavour', fl),
+                 el('div', { className: 'wxd-inline' },
+                   el('label', { className: 'wxd-field' }, 'Min nodes', min),
+                   el('label', { className: 'wxd-field' }, 'Max nodes', max)),
+                 cost);
+    }
+    return nodes;
+  }
+
+  private capacityOf(f: CapacityForm, withFlavor = true): Record<string, unknown> {
+    return f.type === 'ondemand'
+      ? { type: 'ondemand', flavor: withFlavor ? f.flavor : '', cores: f.cores, memory: f.memory }
+      : { type: 'dedicated', name: f.name.trim(), flavor: f.dflavor, min_nodes: f.min, max_nodes: f.max };
+  }
+
+  private async loadEngineOptions() {
+    try {
+      this.engOpts = await api<EngineOptions>('engine_options');
+    } catch (e) {
+      this.engOpts = { storage: [], node_flavors: {}, dedicated_flavors: {} };
+      this.instMsg = { cls: 'wxd-err', text: String((e as Error).message) };
+    }
+    this.paintInstance();
+  }
+
+  private createEngineForm(): Node[] {
+    const opts = this.engOpts;
+    if (!opts) {
+      void this.loadEngineOptions();
+      return [el('p', { className: 'wxd-sub' }, 'Loading engine options…')];
+    }
+    const who = (this.inst?.user ?? 'my').split('@')[0].toLowerCase().replace(/[^a-z0-9-]+/g, '-');
+    const f = (this.engForm ??= {
+      name_: `${who}-spark`.slice(0, 40), version: '3.5', home: opts.storage[0] ?? '', ok: false,
+      type: 'ondemand', flavor: 'mx2.16x128', cores: 8, memory: 64,
+      name: `${who}-dedicated`.slice(0, 60), dflavor: '', min: 1, max: 2
+    });
+    const ver = el('select', {}, ...['3.5', '3.4'].map(v => el('option', { value: v, selected: v === f.version }, v)));
+    ver.onchange = () => (f.version = ver.value);
+    const home = opts.storage.length
+      ? (() => {
+          const sel = el('select', {}, ...opts.storage.map(n => el('option', { value: n, selected: n === f.home }, n)));
+          sel.onchange = () => (f.home = sel.value);
+          return sel;
+        })()
+      : textInput(f.home, v => (f.home = v), 'registered storage name');
+    const ok = el('input', { type: 'checkbox', checked: f.ok });
+    const go = el('button', { className: 'wxd-primary', disabled: !f.ok || !!this.instBusy }, 'Create engine');
+    ok.onchange = () => {
+      f.ok = ok.checked;
+      go.disabled = !ok.checked;
+    };
+    go.onclick = () => void this.instCall('Creating the engine…', async () => {
+      const r = await api<Instance & { new_engine: string | null; message: string; capacity_error: string | null }>(
+        'engines', { name: f.name_.trim(), version: f.version, home: f.home.trim(), capacity: this.capacityOf(f) });
+      this.inst = r;
+      this.engForm = null;
+      if (r.new_engine && r.engines.some(e => e.id === r.new_engine)) {
+        this.engine = r.new_engine;
+        this.labsFor = '';
+      }
+      this.instMsg = r.capacity_error ? { cls: 'wxd-err', text: r.capacity_error } : { cls: 'wxd-ok', text: r.message };
+    });
+    return [
+      el('div', { className: 'wxd-box' },
+        el('label', { className: 'wxd-field' }, 'Engine name', textInput(f.name_, v => (f.name_ = v))),
+        el('div', { className: 'wxd-inline' },
+          el('label', { className: 'wxd-field' }, 'Spark version', ver),
+          el('label', { className: 'wxd-field' }, 'Home storage', home)),
+        ...this.capacityFields(f, opts, true),
+        el('p', { className: 'wxd-sub' }, 'No catalogs are associated with the engine – notebooks and jobs get ' +
+          'catalog access through their Spark conf. Needs permission to create engines on this instance.'),
+        el('label', {}, ok, 'I understand this creates an engine that uses resource units'),
+        el('div', { className: 'wxd-row' }, go))
+    ];
+  }
+
+  // ------------------------------------------------------------ capacity of an engine
+  private async loadCaps(engine: string) {
+    this.capsFor = engine;
+    this.caps = null;
+    this.paintInstance();
+    try {
+      const r = await api<{ capacities: Capacity[] }>(`capacities?engine=${encodeURIComponent(engine)}`);
+      if (this.capsFor === engine) {
+        this.caps = r.capacities;
+        this.capForm = null;
+      }
+    } catch (e) {
+      this.caps = [];
+      this.instMsg = { cls: 'wxd-err', text: String((e as Error).message) };
+    }
+    this.paintInstance();
+  }
+
+  private capacityPanel(): Node[] {
+    if (!this.engOpts) {
+      void this.loadEngineOptions();
+    }
+    if (this.caps === null || !this.engOpts) {
+      return [el('p', { className: 'wxd-sub' }, 'Loading capacity…')];
+    }
+    const od = this.caps.find(c => c.type === 'ondemand');
+    const who = (this.inst?.user ?? 'my').split('@')[0].toLowerCase().replace(/[^a-z0-9-]+/g, '-');
+    const f = (this.capForm ??= {
+      type: od ? 'ondemand' : 'dedicated', flavor: od?.flavor ?? '', ok: false,
+      cores: Math.round(Number(od?.cores) || 8), memory: Math.round(parseFloat(od?.memory ?? '') || 32),
+      name: `${who}-dedicated`.slice(0, 60), dflavor: '', min: 1, max: 2
+    });
+    const list = el('div', { className: 'wxd-caps' }, ...(this.caps.length ? this.caps.map(c =>
+      el('div', {}, el('b', {}, c.type === 'ondemand' ? 'On-demand' : `Dedicated${c.name ? ' ' + c.name : ''}`),
+         ` · ${c.flavor ?? ''} · ${c.size}${c.status ? ' · ' + c.status : ''}`))
+      : [el('div', { className: 'wxd-sub' }, 'No capacity yet.')]));
+    const ok = el('input', { type: 'checkbox', checked: f.ok });
+    const go = el('button', { className: 'wxd-primary', disabled: !f.ok || !!this.instBusy },
+                  f.type === 'ondemand' ? 'Update on-demand limit' : 'Add dedicated capacity');
+    ok.onchange = () => {
+      f.ok = ok.checked;
+      go.disabled = !ok.checked;
+    };
+    const engine = this.engine;
+    go.onclick = () => void this.instCall('Updating capacity…', async () => {
+      const r = await api<{ message: string; capacities: Capacity[] }>(
+        'capacities', { engine, capacity: this.capacityOf(f, false) });
+      this.caps = r.capacities;
+      this.capForm = null;
+      this.instMsg = { cls: 'wxd-ok', text: r.message };
+    });
+    if (f.type === 'ondemand' && !od) {
+      go.disabled = true;
+    }
+    return [
+      el('div', { className: 'wxd-box' },
+        list,
+        ...this.capacityFields(f, this.engOpts, false),
+        ...(f.type === 'ondemand' && !od ? [el('p', { className: 'wxd-warn' }, 'This engine has no on-demand capacity.')] : []),
+        el('p', { className: 'wxd-sub' }, 'Needs permission to manage this engine.'),
+        el('label', {}, ok, f.type === 'ondemand' ? 'Change the limit' : 'I understand dedicated capacity is billed while it exists'),
+        el('div', { className: 'wxd-row' }, go))
+    ];
   }
 
   private createLabForm(): Node[] {

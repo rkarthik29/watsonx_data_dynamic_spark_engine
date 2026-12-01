@@ -83,7 +83,8 @@ to rebuild it for JupyterLab 4.6: `pip install jupyterlab==4.6.4 jupyter_builder
 `jupyterlab-wxd/`: `npm install && npx tsc && jupyter labextension build .`
 
 **Any JupyterLab (no app needed).** `pip install ./jupyterlab-wxd` adds the same sidebar to your own
-JupyterLab 4 with an *instance* section: enter an API key + instance CRN, pick a Spark engine and a running
+JupyterLab 4 with an *instance* section: enter an API key + instance CRN, pick a Spark engine (or create one, with
+on-demand or dedicated capacity, and change an engine's capacity – if your permissions allow) and a running
 Spark lab (or create one), tick catalogs and click **Launch Spark**. The notebook switches to the
 *watsonx.data Spark (lab)* kernel, an IPython kernel started inside the lab through the same gateway, so
 `spark` (with your catalogs) and `wxd` work as above while the notebook stays on your machine. A Jupyter server

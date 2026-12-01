@@ -349,3 +349,83 @@ def engine_status(e: dict) -> str:
 
 def storage_name(s: dict) -> str | None:
     return s.get("display_name") or s.get("bucket_display_name") or s.get("bucket_name") or s.get("name")
+
+
+# ================================================== engine creation & capacity (shared by app and sidebar)
+# IBM Cloud VPC profiles: <family><gen>.<vCPU>x<GB RAM>. watsonx.data's flavours endpoint returns no
+# list, so these are offered as common choices (mx2.16x128 is the on-demand default seen on SaaS).
+NODE_FLAVORS = {
+    "mx2.16x128": "mx2.16x128 – memory optimised, 16 vCPU / 128 GB (default)",
+    "mx2.8x64": "mx2.8x64 – memory optimised, 8 vCPU / 64 GB",
+    "mx2.32x256": "mx2.32x256 – memory optimised, 32 vCPU / 256 GB",
+    "bx2.16x64": "bx2.16x64 – balanced, 16 vCPU / 64 GB",
+    "bx2.32x128": "bx2.32x128 – balanced, 32 vCPU / 128 GB",
+    "cx2.16x32": "cx2.16x32 – compute optimised, 16 vCPU / 32 GB",
+}
+
+# Dedicated capacity flavours as offered by the watsonx.data console ("Add node pool"); note the "ibm."
+# prefix – plain VPC names are rejected with "Given Flavor is not valid". RUs per node per hour.
+DEDICATED_FLAVORS = {
+    "ibm.bx2.16x64": 2.0,
+    "ibm.bx2.32x128": 3.6,
+    "ibm.mx2.16x128": 2.8,
+    "ibm.mx2.32x256": 5.5,
+}
+
+
+def flavor_shape(flavor: str) -> tuple[int | None, int | None]:
+    """(vCPU, GB) parsed from a VPC profile name like mx2.16x128."""
+    m = re.match(r"^(?:ibm\.)?[a-z]+\d*[a-z]*\.(\d+)x(\d+)", flavor or "")
+    return (int(m.group(1)), int(m.group(2))) if m else (None, None)
+
+
+def engine_payload(name: str, version: str, home_storage: str, owner: str = "") -> dict:
+    """Body for POST /v3/spark_engines. No catalogs are associated: jobs and notebooks get catalog
+    access through their Spark conf."""
+    return {
+        "origin": "native",
+        "display_name": name,
+        "description": f"Personal Spark engine for {owner}" if owner else "Spark engine",
+        "tags": ["dynamic-spark-demo"] + ([owner] if owner else []),
+        "configuration": {"default_version": version, "engine_home": {"storage_name": home_storage}},
+    }
+
+
+def capacity_request(capacity: dict) -> dict:
+    """capacity = {"type": "ondemand", "flavor", "cores", "memory"} or
+                  {"type": "dedicated", "name", "flavor", "min_nodes", "max_nodes"}"""
+    if capacity["type"] == "ondemand":
+        return {"ondemand_details": {"flavor": capacity["flavor"], "resource_limit": {
+            "cores": str(capacity["cores"]), "memory": f"{capacity['memory']}G"}}}  # memory needs a unit
+    body = {"type": "dedicated", "dedicated_details": {
+        "flavor": capacity["flavor"], "min_nodes": capacity["min_nodes"], "max_nodes": capacity["max_nodes"]}}
+    if capacity.get("name"):
+        body["name"] = capacity["name"]
+    return body
+
+
+def apply_capacity(client: WxdClient, eid: str, capacity: dict) -> str:
+    """On-demand: update the engine's on-demand capacity limit. Dedicated: add a dedicated capacity.
+    (watsonx.data ignores capacity in the create request, so this runs after an engine is created.)
+    Returns a short status line; raises on failure."""
+    if capacity["type"] == "ondemand":
+        od = next((c for c in client.list_capacities(eid) if c.get("type") == "ondemand"), None)
+        if not od:
+            raise WxdError("The engine has no on-demand capacity to update yet.")
+        body = capacity_request(capacity)
+        if not capacity.get("flavor") or (od.get("ondemand_details") or {}).get("flavor") == capacity["flavor"]:
+            body["ondemand_details"].pop("flavor")  # only send what changes
+        client.update_capacity(eid, od["id"], body)
+        return f"on-demand limit set to {capacity['cores']} cores / {capacity['memory']} GB"
+    client.add_capacity(eid, capacity_request(capacity))
+    return f"dedicated capacity added ({capacity['flavor']}, {capacity['min_nodes']}–{capacity['max_nodes']} nodes)"
+
+
+def capacity_summary(c: dict) -> dict:
+    d = c.get("ondemand_details") or c.get("dedicated_details") or {}
+    lim = d.get("resource_limit") or {}
+    size = (f"{lim.get('cores', '?')} cores / {lim.get('memory', '?')} GB" if lim else
+            f"{d.get('min_nodes', '?')}–{d.get('max_nodes', '?')} nodes")
+    return {"id": c.get("id"), "type": c.get("type"), "name": c.get("name"), "flavor": d.get("flavor"),
+            "size": size, "status": c.get("status"), "default": bool(c.get("is_default")),
+            "cores": lim.get("cores"), "memory": lim.get("memory")}
