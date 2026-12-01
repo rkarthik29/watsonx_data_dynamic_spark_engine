@@ -116,6 +116,13 @@ interface Capacity {
   memory: string | null;
 }
 
+interface Size {
+  label: string;
+  cores: number;
+  memory: number;
+  type: string;
+}
+
 interface CapacityForm {
   type: 'ondemand' | 'dedicated';
   flavor: string;
@@ -208,6 +215,8 @@ class WxdPanel extends Widget {
   private engOpts: EngineOptions | null = null;
   private engForm: (CapacityForm & { name_: string; version: string; home: string; ok: boolean }) | null = null;
   private capOpen = false;
+  private labOpts: { sizes: Size[]; max_executors: number } | null = null;
+  private labForm: { name: string; driver: string; executor: string; executors: number; ok: boolean } | null = null;
   private caps: Capacity[] | null = null;
   private capsFor = '';
   private capForm: CapacityForm & { ok: boolean } | null = null;
@@ -689,24 +698,89 @@ class WxdPanel extends Widget {
     ];
   }
 
+  private async loadLabOptions() {
+    try {
+      this.labOpts = await api<{ sizes: Size[]; max_executors: number }>('lab_options');
+    } catch (e) {
+      this.labOpts = { sizes: [{ label: 'b-2-4', cores: 1, memory: 4, type: 'balanced' }], max_executors: 20 };
+      this.instMsg = { cls: 'wxd-err', text: String((e as Error).message) };
+    }
+    this.paintInstance();
+  }
+
+  private sizeSelect(sizes: Size[], current: string, onChange: (k: string) => void): HTMLSelectElement {
+    const types = [...new Set(sizes.map(t => t.type))];
+    const names: Record<string, string> = { cpu_optimized: 'CPU optimised', balanced: 'Balanced', memory_optimized: 'Memory optimised' };
+    const sel = el('select', {}, ...types.map(ty => {
+      const g = el('optgroup', { label: names[ty] ?? ty });
+      sizes.filter(t => t.type === ty).forEach(t => {
+        const k = `${t.cores}/${t.memory}`;
+        g.append(el('option', { value: k, selected: k === current }, `${t.cores} core${t.cores > 1 ? 's' : ''} / ${t.memory} GB`));
+      });
+      return g;
+    }));
+    sel.onchange = () => onChange(sel.value);
+    return sel;
+  }
+
   private createLabForm(): Node[] {
+    const opts = this.labOpts;
+    if (!opts) {
+      void this.loadLabOptions();
+      return [el('p', { className: 'wxd-sub' }, 'Loading lab sizes…')];
+    }
     const engine = this.inst!.engines.find(e => e.id === this.engine);
-    const name = el('input', { type: 'text', value: `${(this.inst!.user ?? 'my').split('@')[0]}-lab`.slice(0, 32) });
-    const ok = el('input', { type: 'checkbox' });
-    const go = el('button', { className: 'wxd-primary', disabled: true }, 'Create lab');
-    ok.onchange = () => (go.disabled = !ok.checked);
+    const f = (this.labForm ??= {
+      name: `${(this.inst!.user ?? 'my').split('@')[0].toLowerCase()}-lab`.slice(0, 32),
+      driver: '1/4', executor: '1/4', executors: 1, ok: false
+    });
+    const total = el('p', { className: 'wxd-sub' });
+    const showTotal = () => {
+      const [dc, dm] = f.driver.split('/').map(Number);
+      const [ec, em] = f.executor.split('/').map(Number);
+      total.textContent = `Total ${dc + ec * f.executors} cores / ${dm + em * f.executors} GB from ` +
+        `${engine?.name ?? 'the engine'}’s capacity while the lab exists. It keeps running until you delete it ` +
+        'in watsonx.data.';
+    };
+    showTotal();
+    const ok = el('input', { type: 'checkbox', checked: f.ok });
+    const go = el('button', { className: 'wxd-primary', disabled: !f.ok || !!this.instBusy }, 'Create lab');
+    ok.onchange = () => {
+      f.ok = ok.checked;
+      go.disabled = !ok.checked;
+    };
+    const size = (k: string) => {
+      const [cores, memory] = k.split('/').map(Number);
+      return { cores, memory };
+    };
     go.onclick = () => void this.instCall('Creating the lab…', async () => {
-      const r = await api<{ id: string }>('labs', { engine: this.engine, name: name.value.trim() });
+      const r = await api<{ id: string }>('labs', {
+        engine: this.engine, name: f.name.trim(), driver: size(f.driver), executor: size(f.executor),
+        executors: f.executors
+      });
+      this.labForm = null;
       this.instMsg = { cls: 'wxd-ok', text: 'Lab requested – it takes a few minutes to start (⟳ to check).' };
       await this.loadLabs(this.engine, r.id);
     });
     return [
-      el('label', { className: 'wxd-field' }, 'Lab name', name),
-      el('p', { className: 'wxd-sub' },
-        `A Spark lab is a long-running Spark cluster on ${engine?.name ?? 'the engine'} (1 driver + 1 executor, ` +
-        '1 core / 4 GB each). It uses the engine’s capacity until you delete it in watsonx.data.'),
-      el('label', {}, ok, 'I understand this creates a lab that keeps running'),
-      el('div', { className: 'wxd-row' }, go)
+      el('div', { className: 'wxd-box' },
+        el('label', { className: 'wxd-field' }, 'Lab name', textInput(f.name, v => (f.name = v))),
+        el('label', { className: 'wxd-field' }, 'Driver size', this.sizeSelect(opts.sizes, f.driver, k => {
+          f.driver = k;
+          showTotal();
+        })),
+        el('label', { className: 'wxd-field' }, 'Executor size', this.sizeSelect(opts.sizes, f.executor, k => {
+          f.executor = k;
+          showTotal();
+        })),
+        el('label', { className: 'wxd-field' }, 'Executors',
+          numInput(f.executors, 1, v => {
+            f.executors = Math.min(v, opts.max_executors);
+            showTotal();
+          })),
+        total,
+        el('label', {}, ok, 'I understand this creates a lab that keeps running'),
+        el('div', { className: 'wxd-row' }, go))
     ];
   }
 

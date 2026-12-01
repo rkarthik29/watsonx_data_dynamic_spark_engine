@@ -154,6 +154,32 @@ class RefreshHandler(_Base):
         return _public_state()
 
 
+MAX_LAB_EXECUTORS = 20
+
+
+def _sizes(c: wc.WxdClient) -> list[dict]:
+    """Driver/executor sizes watsonx.data accepts (cpu/memory pairs; labels don't always match)."""
+    return [{"label": t.get("label"), "cores": int(t.get("core") or 0), "memory": int(t.get("memory") or 0),
+             "type": t.get("type") or ""} for t in c.list_tshirt_sizes() if t.get("core") and t.get("memory")]
+
+
+def _size(b: dict, allowed: list[dict], what: str) -> tuple[int, int]:
+    cores, memory = int((b or {}).get("cores") or 1), int((b or {}).get("memory") or 4)
+    if allowed and not any(t["cores"] == cores and t["memory"] == memory for t in allowed):
+        raise RuntimeError(f"{cores} cores / {memory} GB is not an allowed {what} size on this instance.")
+    return cores, memory
+
+
+class LabOptionsHandler(_Base):
+    @handler
+    def get(self):
+        try:
+            sizes = _sizes(self.client())
+        except Exception:  # noqa: BLE001 - offer the default only
+            sizes = [{"label": "b-2-4", "cores": 1, "memory": 4, "type": "balanced"}]
+        return {"sizes": sizes, "max_executors": MAX_LAB_EXECUTORS}
+
+
 class LabsHandler(_Base):
     @handler
     def get(self):
@@ -169,11 +195,20 @@ class LabsHandler(_Base):
             raise RuntimeError("Pick an engine and enter a lab name.")
         import base64
 
+        try:
+            allowed = _sizes(c)
+        except Exception:  # noqa: BLE001 - watsonx.data validates the sizes itself
+            allowed = []
+        d_cores, d_mem = _size(b.get("driver"), allowed, "driver")
+        e_cores, e_mem = _size(b.get("executor"), allowed, "executor")
+        executors = int(b.get("executors") or 1)
+        if not 1 <= executors <= MAX_LAB_EXECUTORS:
+            raise RuntimeError(f"Executors must be between 1 and {MAX_LAB_EXECUTORS}.")
         cred = base64.b64encode(f"{L.sql_user(c)}:{c.api_key}".encode()).decode()
         conf = {
-            "ae.spark.executor.count": str(int(b.get("executors") or 1)),
-            "spark.driver.cores": "1", "spark.driver.memory": "4G",
-            "spark.executor.cores": "1", "spark.executor.memory": "4G",
+            "ae.spark.executor.count": str(executors),
+            "spark.driver.cores": str(d_cores), "spark.driver.memory": f"{d_mem}G",
+            "spark.executor.cores": str(e_cores), "spark.executor.memory": f"{e_mem}G",
             # same credential IBM's VS Code extension passes so the lab can reach watsonx.data
             "spark.hadoop.wxd.apikey": "Basic " + cred,
         }
@@ -296,7 +331,7 @@ def setup(server_app):
     routes = [("state", StateHandler), ("connect", ConnectHandler), ("disconnect", DisconnectHandler),
               ("refresh", RefreshHandler), ("labs", LabsHandler), ("use", UseHandler),
               ("engine_options", EngineOptionsHandler), ("engines", EnginesHandler),
-              ("capacities", CapacitiesHandler)]
+              ("capacities", CapacitiesHandler), ("lab_options", LabOptionsHandler)]
     web_app.add_handlers(".*$", [(url_path_join(base, p), h) for p, h in routes])
     try:
         install_kernelspec(server_app.log)

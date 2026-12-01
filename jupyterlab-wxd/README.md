@@ -15,6 +15,8 @@ jupyter lab
    - **➕ Create a new engine…** in the engine list: name, Spark version, home storage and capacity –
      *on-demand* (node flavour + cores/memory limit) or *dedicated* (flavour + min/max nodes, with the RU cost).
      watsonx.data ignores capacity at create time, so it is applied right after the engine is created.
+   - **➕ Create a new lab…** in the lab list: driver size, executor size (the cpu/memory pairs the instance
+     allows, from `GET /v3/spark_engines/spark_tshirt_sizes`) and number of executors, with the total shown.
    - **Capacity** next to the engine: see its capacities, change the on-demand limit or add dedicated capacity.
    - Both need the matching permissions on the instance; without them watsonx.data's 401/403 is shown in the
      sidebar. Creating anything asks for a confirmation tick first.
