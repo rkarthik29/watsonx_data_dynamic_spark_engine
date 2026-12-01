@@ -373,10 +373,17 @@ class WxdPanel extends Widget {
     ];
   }
 
-  private async loadLabs(engine: string, select?: string) {
+  private labTimer: number | null = null;
+
+  /** Load the engine's labs. `quiet`: a background re-check – no "Loading…", and the panel is only
+   * repainted when a lab's state changed (so typing in a field isn't interrupted). */
+  private async loadLabs(engine: string, select?: string, quiet = false) {
     this.labsFor = engine;
-    this.labs = null;
-    this.paintInstance();
+    if (!quiet) {
+      this.labs = null;
+      this.paintInstance();
+    }
+    const before = JSON.stringify(this.labs);
     try {
       const r = await api<{ labs: Lab[] }>(`labs?engine=${encodeURIComponent(engine)}`);
       if (this.labsFor !== engine) {
@@ -384,13 +391,39 @@ class WxdPanel extends Widget {
       }
       this.labs = r.labs;
       const keep = select ?? this.lab;
-      this.lab = r.labs.some(l => l.id === keep) ? keep
+      this.lab = r.labs.some(l => l.id === keep) || keep === NEW_LAB ? keep
         : (r.labs.find(isRunning) ?? r.labs[0])?.id ?? NEW_LAB;
     } catch (e) {
+      if (quiet) {
+        return this.scheduleLabCheck(engine); // try again later
+      }
       this.labs = [];
       this.instMsg = { cls: 'wxd-err', text: String((e as Error).message) };
     }
-    this.paintInstance();
+    if (!quiet || JSON.stringify(this.labs) !== before) {
+      this.paintInstance();
+    }
+    this.scheduleLabCheck(engine);
+  }
+
+  /** While a lab is still starting (deploying, resuming…), check again every 15 s. */
+  private scheduleLabCheck(engine: string) {
+    if (this.labTimer !== null) {
+      window.clearTimeout(this.labTimer);
+      this.labTimer = null;
+    }
+    if (!this.labs?.some(l => !isRunning(l) && !['stopped', 'paused', 'failed', 'deleted'].includes(l.state))) {
+      return;
+    }
+    this.labTimer = window.setTimeout(() => {
+      this.labTimer = null;
+      if (this.labsFor === engine && this.inst?.connected) {
+        if (this.instBusy || !this.isVisible) {
+          return this.scheduleLabCheck(engine);
+        }
+        void this.loadLabs(engine, undefined, true);
+      }
+    }, 15000);
   }
 
   private launchForm(i: Instance): Node[] {
@@ -453,7 +486,7 @@ class WxdPanel extends Widget {
         return nodes;
       }
       if (lab && !isRunning(lab)) {
-        nodes.push(el('p', { className: 'wxd-warn' }, `This lab is ${lab.state}. Wait until it is running (⟳).`));
+        nodes.push(el('p', { className: 'wxd-warn' }, `This lab is ${lab.state}. It is checked again every 15 s; Launch is enabled once it is running.`));
       }
     }
 
