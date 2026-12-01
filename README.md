@@ -34,7 +34,10 @@ Optional env vars to prefill the sidebar: `WXD_INSTANCE_CRN`, `WXD_BASE_URL`.
 - **Catalogs** (left): the connection's catalogs as checkboxes. Checked catalogs are injected into
   Spark jobs and are the SQL tab's catalog context.
 - **Spark**: pick an engine or *➕ Create new Spark engine* (capacity **on-demand** or **dedicated**, node
-  flavour, cores and memory – sent as `configuration.default_capacity`); pause/resume, delete. Catalogs are never
+  flavour, cores and memory). watsonx.data ignores `configuration.default_capacity` at create time (every new
+  engine starts with an 8-core / 32 GB on-demand capacity), so the app applies the chosen capacity right after
+  the engine is created: it updates the on-demand limit (`PATCH /v3/spark_engines/{id}/capacities/{cid}`) or adds
+  a dedicated capacity (`POST /v3/spark_engines/{id}/capacities`). Pause/resume, delete. Catalogs are never
   associated with the engine; submit jobs and track applications. Jobs are either **written in the PySpark editor** or point at
   an **existing file**. Editor code is sent one of two ways:
   - **Inline in the request** (default): the code is gzip+base64-encoded into the first job argument and
