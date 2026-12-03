@@ -100,7 +100,7 @@ wxd.connect()                         # checkboxes to pick catalogs (your checke
 
 `%%sql` cells run Spark SQL and show the result as a table plus, when it fits, a chart (`--limit`, `--chart`,
 `--x`, `--y`, `--var`, `--no-table`; the DataFrame is kept as `_sql`). With the
-[jupyterlab_wxd](https://github.com/rkarthik29/jupyterlab_wxd) extension (v0.3+, branch `sql-magic` for now) the
+[jupyterlab_wxd](https://github.com/rkarthik29/jupyterlab_wxd) extension (v0.3+) the
 table is sortable and filterable; otherwise it is plain HTML.
 
 Catalog access uses the same Spark conf as jobs (no engine association). The API key comes from
