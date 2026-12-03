@@ -827,10 +827,26 @@ def submit_job(eng: dict):
     cat_objs = [c for c in catalogs if wxd.catalog_name(c) in selected]
 
     j1, j2 = st.columns(2)
-    source = j1.radio("Code", ["Write code", "Existing file"], horizontal=True, key="spark_src")
-    app_name = j2.text_input("Application name", value=f"{user_slug}-job")
+    source = j1.radio("Code", ["Write code", "Templates (batch)", "Existing file"], horizontal=True, key="spark_src",
+                      help="Templates (batch): tick several template jobs and submit them together, one application "
+                           "each, with the same sizes and capacity.")
+    batch = source == "Templates (batch)"
+    app_name = j2.text_input("Application name", value=f"{user_slug}-job", disabled=batch,
+                             help="Batch jobs are named after their template, e.g. tpcds-q5-<timestamp>." if batch else None)
     app_path, code, code_cfg, runner, delivery = "", "", None, None, None
-    if source == "Write code":
+    picks: list[str] = []
+    if batch:
+        picks = st.multiselect(
+            "Templates to submit", list(spark_templates.TEMPLATES), key="batch_templates",
+            placeholder="Choose one or more template jobs",
+            help="Each becomes its own application. The TPC-DS jobs run against the first checked catalog, "
+                 f"schema `{spark_templates.TPCDS_SCHEMA}`.")
+        code = spark_templates.TEMPLATES[picks[0]] if picks else ""
+        delivery = "Inline in the request"
+        cfg = conn.get("code_bucket") or {}
+        runner = runner_settings(cfg if code_bucket_ready(cfg) else None)
+        code_cfg = code_bucket_settings(optional=True)
+    elif source == "Write code":
         code_key = f"spark_code::{ss.active}"
         ss.setdefault(code_key, wxd_storage.SPARK_TEMPLATE)
 
@@ -915,7 +931,7 @@ def submit_job(eng: dict):
         conf_ok = False
 
     args = args_text.split()
-    inline = source == "Write code" and delivery == "Inline in the request"
+    inline = (source == "Write code" and delivery == "Inline in the request") or batch
     if use_das:
         das = das_conf(cat_objs, [runner or "", app_path or ""])
         conf = {**das, **conf}  # explicit / extra conf wins
@@ -961,6 +977,14 @@ def submit_job(eng: dict):
 
     if source == "Existing file":
         can_submit = bool(app_path.strip())
+    elif batch:
+        can_submit = bool(picks and runner)
+        if not runner:
+            st.caption("⬆️ Submit is disabled until the **Runner** section has a path to runner.py.")
+        elif picks:
+            st.caption(f"{len(picks)} job(s), each {drv_c + n_exe * exe_c} cores · {drv_m + n_exe * exe_m} GB – "
+                       f"**{len(picks) * (drv_c + n_exe * exe_c)} cores · {len(picks) * (drv_m + n_exe * exe_m)} GB** "
+                       "if they all run at once. The preview shows the first one.")
     elif inline:
         can_submit = bool(code.strip() and runner)
         if not runner:
@@ -970,6 +994,11 @@ def submit_job(eng: dict):
         can_submit = bool(code.strip() and code_cfg)
         if not code_cfg:
             st.caption("Configure the code bucket above to upload code from the editor.")
+    if batch:
+        label = f"🚀 Submit {len(picks)} job{'s' if len(picks) != 1 else ''}" if picks else "🚀 Submit jobs"
+        if st.button(label, type="primary", disabled=not (can_submit and conf_ok)):
+            submit_batch(eng, eid, payload, picks, args[1:], request, cap_mode)
+        return
     if st.button("🚀 Submit application", type="primary", disabled=not (can_submit and conf_ok)):
         try:
             body = copy.deepcopy(payload)
@@ -999,6 +1028,58 @@ def submit_job(eng: dict):
             st.rerun()
         except Exception as e:  # noqa: BLE001
             show_error(e)
+
+
+def template_job_name(template: str) -> str:
+    """"TPC-DS Q5: sales, …" -> "tpcds-q5"; "TPC-DS: all six …" -> "tpcds-all"; others: first words."""
+    m = re.match(r"TPC-DS (Q\d+)", template)
+    if m:
+        return f"tpcds-{m.group(1).lower()}"
+    if template.startswith("TPC-DS"):
+        return "tpcds-all"
+    return re.sub(r"[^a-z0-9]+", "-", template.split("(")[0].lower()).strip("-")[:16] or "job"
+
+
+def submit_batch(eng: dict, eid: str, payload: dict, picks: list[str], args: list[str], request, cap_mode: str):
+    """One application per picked template, same conf/sizes; capacity chosen per job at submit time (jobs
+    submitted earlier in the batch count)."""
+    results, submitted = [], 0
+    progress = st.progress(0.0, text="Submitting…")
+    for i, tpl in enumerate(picks, 1):
+        name = unique_app_name(template_job_name(tpl))
+        try:
+            body = copy.deepcopy(payload)
+            body["application_details"]["name"] = name
+            body["application_details"]["conf"]["spark.app.name"] = name
+            body["application_details"]["arguments"] = [wxd_storage.encode_code(spark_templates.TEMPLATES[tpl]), *args]
+            cap, why = plan_capacity(eid, request, cap_mode)
+            if not cap:
+                raise WxdError(f"not submitted – {why}")
+            body["capacity"] = {"id": cap["id"]}
+            res = client.submit_application(eid, body)
+            app_id = res.get("id") or res.get("application_id") or "?"
+            ss.submissions.insert(0, {"connection": ss.active, "engine": wxd.engine_name(eng),
+                                      "app_id": app_id, "name": name, "catalogs": ",".join(selected)})
+            if cap_mode == "auto" and cap.get("type") == "dedicated":
+                ss.setdefault("fallback_bodies", {})[app_id] = {"eid": eid, "body": body,
+                                                                "base": template_job_name(tpl)}
+            results.append({"Template": tpl, "Application": name, "ID": app_id,
+                            "Capacity": f"{cap.get('type')} · {cap.get('name') or ''}", "Result": "✅ submitted"})
+            submitted += 1
+        except Exception as e:  # noqa: BLE001 - keep going with the rest of the batch
+            results.append({"Template": tpl, "Application": name, "ID": "", "Capacity": "",
+                            "Result": f"❌ {str(e)[:200]}"})
+        progress.progress(i / len(picks), text=f"Submitted {submitted} of {len(picks)}…")
+        if i < len(picks):
+            time.sleep(1.1)  # names carry a seconds timestamp; also spaces out the capacity checks
+    progress.empty()
+    st.dataframe(pd.DataFrame(results), hide_index=True, width="stretch")
+    if submitted:
+        ss[f"_apps_active::{eid}"] = True
+        st.success(f"Submitted {submitted} of {len(picks)} job(s). Close this pop-up to follow them under "
+                   "**Applications**.")
+    else:
+        st.error("No job was submitted – see the results above.")
 
 
 NO_RESOURCES = ("sufficient resources were not available", "could not be queued")

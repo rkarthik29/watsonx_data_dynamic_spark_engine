@@ -430,6 +430,76 @@ def test_clicking_application_row_opens_details():
     assert any("E2E_OK" in c.value for c in at.code), [c.value[:60] for c in at.code]
 
 
+def test_batch_submits_one_job_per_template():
+    """Templates (batch): tick two TPC-DS templates, one click submits two applications with the same sizes."""
+    from streamlit.testing.v1 import AppTest
+    import wxd_storage
+
+    def js_eval(js_expressions="", key=None, **_):
+        return json.dumps({"list": json.dumps([CONN]), "old": None}) if key == "ls_load" else None
+
+    calls = []
+    patches = [
+        mock.patch("streamlit_js_eval.streamlit_js_eval", side_effect=js_eval),
+        mock.patch.object(wxd.WxdClient, "token", return_value="tok"),
+        mock.patch.object(wxd.WxdClient, "identity", return_value={"email": "a@b.c"}),
+        mock.patch.object(wxd.WxdClient, "list_catalogs", return_value=[CATALOG]),
+        mock.patch.object(wxd.WxdClient, "list_storage", return_value=STORAGE),
+        mock.patch.object(wxd.WxdClient, "list_spark_engines", return_value=[ENGINE]),
+        mock.patch.object(wxd.WxdClient, "list_presto_engines", return_value=[]),
+        mock.patch.object(wxd.WxdClient, "list_tshirt_sizes", return_value=[{"label": "b-2-4", "core": 1, "memory": 4, "type": "balanced"}, {"label": "c-4-8", "core": 2, "memory": 4, "type": "cpu_optimized"}]),
+        mock.patch.object(wxd.WxdClient, "list_query_servers", return_value=[]),
+        mock.patch.object(wxd.WxdClient, "list_labs", return_value=[]),
+        mock.patch.object(wxd.WxdClient, "list_applications", return_value=[]),
+        mock.patch.object(wxd.WxdClient, "list_capacities", return_value=DEFAULT_OD),
+        mock.patch.object(wxd.WxdClient, "list_flavors", return_value=[]),
+        mock.patch.object(wxd.WxdClient, "engine_metrics", return_value={}),
+        mock.patch.object(wxd.WxdClient, "submit_application",
+                          side_effect=lambda eid, body: calls.append(body) or {"id": f"app-{len(calls)}"}),
+    ]
+    for p in patches:
+        p.start()
+    try:
+        at = AppTest.from_file(os.path.join(ROOT, "app.py"), default_timeout=90)
+        at.run()
+        for cb in at.checkbox:
+            if "iceberg_demo" in (cb.key or ""):
+                cb.check()
+        at.run()
+        next(b for b in at.button if b.label == "🚀 Submit job").click()
+        at.run()
+        next(r for r in at.radio if r.key == "spark_src").set_value("Templates (batch)")
+        at.run()
+        assert not at.exception, at.exception
+        ms = next(m for m in at.multiselect if m.key == "batch_templates")
+        q3 = next(o for o in ms.options if o.startswith("TPC-DS Q3"))
+        q5 = next(o for o in ms.options if o.startswith("TPC-DS Q5"))
+        ms.set_value([q3, q5])
+        next(n for n in at.number_input if n.key == "job_n_exe").set_value(3)
+        at.run()
+        assert not at.exception, at.exception
+        btn = next(b for b in at.button if b.label.startswith("🚀 Submit 2 jobs"))
+        btn.click()
+        at.run()
+        assert not at.exception, at.exception
+    finally:
+        for p in patches:
+            p.stop()
+
+    assert len(calls) == 2, f"expected 2 submissions, got {len(calls)}"
+    names = [c["application_details"]["name"] for c in calls]
+    assert names[0].startswith("tpcds-q3-") and names[1].startswith("tpcds-q5-") and len(set(names)) == 2, names
+    codes = [wxd_storage.decode_code(c["application_details"]["arguments"][0]) for c in calls]
+    assert "i_manufact_id = 128" in codes[0] and "ROLLUP" in codes[1].upper(), "wrong template sent"
+    for c in calls:
+        conf = c["application_details"]["conf"]
+        assert c["application_details"]["application"] == CONN["runner_path"]
+        assert conf["spark.executor.instances"] == "3" and conf["spark.wxd.catalog"] == "iceberg_demo"
+        assert conf["spark.app.name"] == c["application_details"]["name"]
+        assert c["capacity"] == {"id": "cap-od"}
+        assert c["application_details"]["arguments"][1:] == ["iceberg_demo"]
+
+
 if __name__ == "__main__":
     test_conf_helpers()
     test_app_spark_tab_payload()
@@ -443,5 +513,6 @@ if __name__ == "__main__":
     test_failed_dedicated_job_is_resubmitted_on_ondemand()
     test_delete_engine_confirms_and_reports()
     test_job_sizes_are_valid_pairs()
+    test_batch_submits_one_job_per_template()
     test_clicking_application_row_opens_details()
     print("all passed")
