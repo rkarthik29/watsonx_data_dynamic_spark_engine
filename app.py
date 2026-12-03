@@ -449,7 +449,8 @@ def _fmt(x: float) -> str:
 def engine_availability(eid: str):
     """Free cores / memory and running jobs, live from GET /v3/spark_engines/{id}/metrics."""
     try:
-        avail = wxd.capacity_availability(client.engine_metrics(eid))
+        raw = client.engine_metrics(eid)
+        avail = wxd.capacity_availability(raw)
     except Exception as e:  # noqa: BLE001 - only informational
         st.caption(f"Capacity usage unavailable: {e}")
         return
@@ -462,6 +463,21 @@ def engine_availability(eid: str):
     m2.metric("Memory free", f"{_fmt(o['memory_free'])} of {_fmt(o['memory'])} GB",
               help=f"{_fmt(o['memory_used'])} GB in use")
     m3.metric("Running jobs", o["jobs"])
+    with st.expander("How these are calculated – API response"):
+        st.caption(f"`GET /v3/spark_engines/{eid}/metrics` returns the limit (`resource_limit`), what is in use "
+                   "(`resource_consumption`) and `active_spark_jobs`. *Free* is not in the response – the app "
+                   "calculates it as limit − in use.")
+        rows = [("Overall (overall_usage)", o)] + [
+            (f"{u.get('name') or cid} ({u.get('type')})", u) for cid, u in avail["capacities"].items()]
+        st.dataframe(pd.DataFrame([{
+            "Capacity": name,
+            "Cores limit (API)": _fmt(u["cores"]), "Cores in use (API)": _fmt(u["cores_used"]),
+            "Cores free (calc.)": f"{_fmt(u['cores'])} − {_fmt(u['cores_used'])} = {_fmt(u['cores_free'])}",
+            "Memory limit GB (API)": _fmt(u["memory"]), "Memory in use GB (API)": _fmt(u["memory_used"]),
+            "Memory free GB (calc.)": f"{_fmt(u['memory'])} − {_fmt(u['memory_used'])} = {_fmt(u['memory_free'])}",
+            "Running jobs (API)": u["jobs"],
+        } for name, u in rows]), hide_index=True, width="stretch")
+        st.json(raw, expanded=False)
 
 
 def capacity_panel(eng: dict):
