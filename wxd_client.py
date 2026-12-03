@@ -282,6 +282,11 @@ class WxdClient:
     def list_capacities(self, engine_id: str) -> list[dict]:
         return _first_list(self._request("GET", f"/v3/spark_engines/{engine_id}/capacities"), "capacities")
 
+    def engine_metrics(self, engine_id: str) -> dict:
+        """Live usage per capacity and overall: resource_limit, resource_consumption (cores, memory GB),
+        active_spark_jobs, min/max/curNodes. See capacity_availability()."""
+        return self._request("GET", f"/v3/spark_engines/{engine_id}/metrics")
+
     def list_tshirt_sizes(self) -> list[dict]:
         """Allowed driver/executor sizes: [{"label": "b-2-8", "core": 2, "memory": 8, "type": "balanced"}, ...].
         Applications must use one of these cpu/memory pairs for the driver and for executors."""
@@ -429,3 +434,29 @@ def capacity_summary(c: dict) -> dict:
     return {"id": c.get("id"), "type": c.get("type"), "name": c.get("name"), "flavor": d.get("flavor"),
             "size": size, "status": c.get("status"), "default": bool(c.get("is_default")),
             "cores": lim.get("cores"), "memory": lim.get("memory")}
+
+
+def _num(v) -> float:
+    try:
+        return float(str(v).rstrip("GgBb ") or 0)
+    except ValueError:
+        return 0.0
+
+
+def _usage(m: dict) -> dict:
+    lim, used = m.get("resource_limit") or {}, m.get("resource_consumption") or {}
+    cores, mem = _num(lim.get("cores")), _num(lim.get("memory"))
+    ucores, umem = _num(used.get("cores")), _num(used.get("memory"))
+    return {"cores": cores, "cores_used": ucores, "cores_free": max(cores - ucores, 0.0),
+            "memory": mem, "memory_used": umem, "memory_free": max(mem - umem, 0.0),
+            "jobs": int(_num(m.get("active_spark_jobs"))), "nodes": m.get("curNodes")}
+
+
+def capacity_availability(metrics: dict) -> dict:
+    """From GET /v3/spark_engines/{id}/metrics: {"overall": usage, "capacities": {capacity id: usage + name/type}}
+    where usage = cores, cores_used, cores_free, memory, memory_used, memory_free (GB), jobs, nodes."""
+    caps = {}
+    for m in (metrics or {}).get("metrics") or []:
+        caps[m.get("id")] = {**_usage(m), "name": m.get("name"), "type": m.get("type"), "status": m.get("status")}
+    overall = (metrics or {}).get("overall_usage")
+    return {"overall": _usage(overall) if overall else None, "capacities": caps}

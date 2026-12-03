@@ -442,6 +442,28 @@ def apply_capacity(eid: str, capacity: dict) -> str:
         return "capacity could not be applied – see Capacity"
 
 
+def _fmt(x: float) -> str:
+    return f"{x:g}" if x == int(x) else f"{x:.1f}"
+
+
+def engine_availability(eid: str):
+    """Free cores / memory and running jobs, live from GET /v3/spark_engines/{id}/metrics."""
+    try:
+        avail = wxd.capacity_availability(client.engine_metrics(eid))
+    except Exception as e:  # noqa: BLE001 - only informational
+        st.caption(f"Capacity usage unavailable: {e}")
+        return
+    o = avail["overall"]
+    if not o:
+        return
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Cores free", f"{_fmt(o['cores_free'])} of {_fmt(o['cores'])}",
+              help=f"{_fmt(o['cores_used'])} in use across the engine's capacities")
+    m2.metric("Memory free", f"{_fmt(o['memory_free'])} of {_fmt(o['memory'])} GB",
+              help=f"{_fmt(o['memory_used'])} GB in use")
+    m3.metric("Running jobs", o["jobs"])
+
+
 def capacity_panel(eng: dict):
     eid = wxd.engine_id(eng)
     if True:  # rendered inside the "Capacity" pop-up
@@ -455,13 +477,21 @@ def capacity_panel(eng: dict):
         except Exception as e:  # noqa: BLE001
             show_error(e)
             return
+        try:
+            usage = wxd.capacity_availability(client.engine_metrics(eid))["capacities"]
+        except Exception:  # noqa: BLE001 - usage columns stay empty
+            usage = {}
         rows = []
         for c in caps:
             d = c.get("ondemand_details") or c.get("dedicated_details") or {}
             lim = d.get("resource_limit") or {}
             size = (f"{lim.get('cores', '?')} cores / {lim.get('memory', '?')} GB" if lim else
                     f"{d.get('min_nodes', '?')}–{d.get('max_nodes', '?')} nodes")
+            u = usage.get(c.get("id"))
             rows.append({"Type": c.get("type"), "Flavour": d.get("flavor"), "Size": size,
+                         "In use": f"{_fmt(u['cores_used'])} cores / {_fmt(u['memory_used'])} GB" if u else "",
+                         "Free": f"{_fmt(u['cores_free'])} cores / {_fmt(u['memory_free'])} GB" if u else "",
+                         "Jobs": u["jobs"] if u else None,
                          "Status": c.get("status"), "Default": bool(c.get("is_default"))})
         if rows:
             st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
@@ -1270,6 +1300,7 @@ with tab_spark:
         if s5.button("🔄", key="ref_eng", help="Refresh engines", width="stretch"):
             ss["_refresh_engines"] = True
             st.rerun()
+        engine_availability(chosen)
         engine_actions(eng)
         st.divider()
         applications(eng)

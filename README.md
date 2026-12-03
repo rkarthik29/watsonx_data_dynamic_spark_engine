@@ -60,6 +60,7 @@ Optional env vars to prefill the sidebar: `WXD_INSTANCE_CRN`, `WXD_BASE_URL`.
 | Spark labs | `GET/POST/DELETE /v3/spark_engines/{id}/clusters[/{lab}]`, `/pause`, `/resume` |
 | Lab gateway | `wss://<host>/lakehouse/api/v3/spark_engines/{id}/clusters/{lab}/connect` |
 | Spark engines | `GET/POST/DELETE /v3/spark_engines`, `/catalogs`, `/pause`, `/resume` |
+| Engine capacity & usage | `GET/POST/PATCH /v3/spark_engines/{id}/capacities`, `GET /v3/spark_engines/{id}/metrics` (limit, in use, running jobs) |
 | Spark jobs | `POST/GET/DELETE /v3/spark_engines/{id}/applications[/{app_id}]` |
 | Presto engines | `GET /v3/presto_engines`, `GET /v3/prestissimo_engines` |
 
