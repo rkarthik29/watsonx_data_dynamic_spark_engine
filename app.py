@@ -446,10 +446,13 @@ def _fmt(x: float) -> str:
     return f"{x:g}" if x == int(x) else f"{x:.1f}"
 
 
+@st.fragment
 def engine_availability(eid: str):
-    """Free cores / memory and running jobs, live from GET /v3/spark_engines/{id}/metrics."""
+    """Free cores / memory and running jobs, live from GET /v3/spark_engines/{id}/metrics. A fragment: its
+    🔄 re-fetches only this section."""
     try:
         raw = client.engine_metrics(eid)
+        fetched = time.strftime("%H:%M:%S")
         avail = wxd.capacity_availability(raw)
     except Exception as e:  # noqa: BLE001 - only informational
         st.caption(f"Capacity usage unavailable: {e}")
@@ -457,14 +460,18 @@ def engine_availability(eid: str):
     o = avail["overall"]
     if not o:
         return
-    m1, m2, m3 = st.columns(3)
+    m1, m2, m3, m4 = st.columns([3, 3, 3, 1], vertical_alignment="center")
+    # clicking a button re-runs this fragment, which fetches the metrics again
+    m4.button("🔄", key=f"ref_metrics::{eid}", help="Fetch the capacity usage from the API again")
+    m4.caption(fetched)
     m1.metric("Cores free", f"{_fmt(o['cores_free'])} of {_fmt(o['cores'])}",
               help=f"{_fmt(o['cores_used'])} in use across the engine's capacities")
     m2.metric("Memory free", f"{_fmt(o['memory_free'])} of {_fmt(o['memory'])} GB",
               help=f"{_fmt(o['memory_used'])} GB in use")
     m3.metric("Running jobs", o["jobs"])
     with st.expander("How these are calculated – API response"):
-        st.caption(f"`GET /v3/spark_engines/{eid}/metrics` returns the limit (`resource_limit`), what is in use "
+        st.caption(f"Fetched at {fetched} (🔄 above fetches again). "
+                   f"`GET /v3/spark_engines/{eid}/metrics` returns the limit (`resource_limit`), what is in use "
                    "(`resource_consumption`) and `active_spark_jobs`. *Free* is not in the response – the app "
                    "calculates it as limit − in use.")
         rows = [("Overall (overall_usage)", o)] + [
