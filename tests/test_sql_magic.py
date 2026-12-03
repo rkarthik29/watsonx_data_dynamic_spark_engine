@@ -38,7 +38,19 @@ def test_chart_choice():
     assert _chart([("d", T), ("n", N)], [("2001-01-01", 1), ("2001-01-02", 2)]) == ("line", "d", "n")
     assert _chart([("p", N), ("q", N)], [(1, 2), (3, 4)]) == ("point", "p", "q")
     assert _chart([("cat", S), ("a", N), ("b", N)], [("x", 1, 2), ("y", 3, 4)]) == ("bar", "cat", "value")  # folded
-    assert _chart([("c", S), ("n", N)], [(str(i), i) for i in range(60)]) is None  # too many categories
+    # many categories, one row each (e.g. GROUP BY … ORDER BY revenue DESC): first 30 in query order
+    spec = w.chart_spec([{"name": "c", "type": S}, {"name": "n", "type": N}], [(str(i), i) for i in range(51)])
+    assert len(spec["data"]["values"]) == 30 and spec["data"]["values"][0]["c"] == "0" and "of 51" in spec["title"]["text"]
+    assert _chart([("c", S), ("n", N)], [(str(i % 60), i) for i in range(120)]) is None  # many cats, repeated
+    # the store example: id + name + revenue, one row per store -> bar by id, no colour by name
+    spec = w.chart_spec([{"name": "s_store_id", "type": S}, {"name": "s_store_name", "type": S},
+                         {"name": "revenue", "type": N}], [(f"S{i}", ["eing", "bar", "able"][i % 3], 9e8 - i) for i in range(51)])
+    assert spec["encoding"]["x"]["field"] == "s_store_id" and "color" not in spec["encoding"]
+    # SELECT * style: wide, all numeric -> no chart; ticket numbers are identifiers
+    wide = [(f"c{i}", N) for i in range(10)]
+    assert _chart(wide, [tuple(range(10)), tuple(range(1, 11))]) is None
+    assert _chart([("ss_ticket_number", N), ("a", N), ("b", N)], [(1, 2, 3), (4, 5, 6)]) == ("point", "a", "b")
+    assert _chart([("a", N), ("b", N), ("c", N)], [(1, 2, 3), (4, 5, 6)]) is None  # 3 measures: no auto scatter
     assert _chart([("c", S), ("n", N)], [("a", 1)]) is None                       # one row
     assert _chart([("c", S), ("d", S)], [("a", "b"), ("c", "d")]) is None          # nothing numeric
     assert _chart([("c", S), ("n", N)], [(str(i), i) for i in range(60)], kind="bar") == ("bar", "c", "n")

@@ -354,10 +354,13 @@ def autostart():
 SQL_MIME = "application/vnd.wxd.sqltable+json"
 VEGA_MIME = "application/vnd.vegalite.v5+json"
 SQL_LIMIT = 1000           # rows brought back to the notebook
-MAX_CATEGORIES = 50        # no automatic chart beyond this many distinct x values
+MAX_CATEGORIES = 50        # more distinct x values than this: chart the first TOP_CATEGORIES rows
+TOP_CATEGORIES = 30
+MAX_AUTO_COLUMNS = 8       # wider results (e.g. SELECT *) get no automatic chart
 MAX_SERIES = 5             # numeric columns charted together
 _NUMERIC = ("byte", "short", "integer", "long", "float", "double", "decimal")
-_KEY_NAME = __import__("re").compile(r"(^|_)(id|sk|key)$", __import__("re").I)  # numeric keys aren't measures
+# numeric identifiers aren't measures: …_sk, …_id, id, …_key, …_number, …_num, …_no
+_KEY_NAME = __import__("re").compile(r"(^|_)(id|sk|key|number|num|no)$", __import__("re").I)
 
 
 def _kind(type_name: str) -> str:
@@ -398,23 +401,32 @@ def result_payload(columns: list[dict], rows: list, *, truncated: bool = False, 
 def chart_spec(columns: list[dict], rows: list, kind: str = "auto", x: str | None = None,
                y: list[str] | None = None) -> dict | None:
     """A Vega-Lite spec for the result, or None when no chart fits. auto: text x → bar, date/time x → line,
-    two numbers → scatter; skipped for fewer than 2 rows or more than MAX_CATEGORIES categories."""
+    exactly two numbers → scatter; none for fewer than 2 rows or more than MAX_AUTO_COLUMNS columns. With more
+    than MAX_CATEGORIES categories, a bar chart shows the first TOP_CATEGORIES rows (the query's order)."""
     if kind == "none" or not rows:
+        return None
+    if kind == "auto" and len(columns) > MAX_AUTO_COLUMNS:
         return None
     names = [c["name"] for c in columns]
     kinds = {c["name"]: c["type"] for c in columns}
     dims = [n for n in names if kinds[n] in ("string", "temporal", "boolean")]
     meas = [n for n in names if kinds[n] == "number" and not _KEY_NAME.search(n)]
-    xs = x or (dims[0] if dims else (meas[0] if len(meas) >= 2 else None))
+    xs = x or (dims[0] if dims else (meas[0] if len(meas) == 2 or (kind != "auto" and len(meas) >= 2) else None))
     ys = [c for c in (y or [m for m in meas if m != xs][:MAX_SERIES]) if c in kinds]
     if not xs or xs not in kinds or not ys:
         return None
+    title = None
+    xi = names.index(xs)
     if kind == "auto":
         if len(rows) < 2:
             return None
         kind = "line" if kinds[xs] == "temporal" else "scatter" if kinds[xs] == "number" else "bar"
-        if kind == "bar" and len({r[names.index(xs)] for r in rows}) > MAX_CATEGORIES:
-            return None
+        n_cats = len({r[xi] for r in rows})
+        if kind == "bar" and n_cats > MAX_CATEGORIES:
+            if n_cats < len(rows):  # many categories and several rows each: no sensible cut
+                return None
+            title = f"first {TOP_CATEGORIES} of {len(rows)} (in the query's order)"
+            rows = rows[:TOP_CATEGORIES]
     field = lambda n: n.replace(".", "\\.")  # noqa: E731 - dots mean nesting in Vega-Lite fields
     xtype = {"temporal": "temporal", "number": "quantitative"}.get(kinds[xs], "nominal")
     enc = {"x": {"field": field(xs), "type": xtype, "title": xs}}
@@ -426,6 +438,8 @@ def chart_spec(columns: list[dict], rows: list, kind: str = "auto", x: str | Non
             "width": max(320, min(900, 30 * len({r[names.index(xs)] for r in rows}) * (len(ys) if kind == "bar" else 1)))
             if kind == "bar" else 640, "height": 260,
             "mark": {"type": {"bar": "bar", "line": "line", "scatter": "point"}.get(kind, "bar"), "tooltip": True}}
+    if title:
+        spec["title"] = {"text": title, "fontSize": 11, "fontWeight": "normal", "anchor": "start"}
     if kind == "line":
         spec["mark"]["point"] = True
     if len(ys) > 1:
@@ -437,11 +451,11 @@ def chart_spec(columns: list[dict], rows: list, kind: str = "auto", x: str | Non
     else:
         enc["y"] = {"field": field(ys[0]), "type": "quantitative", "title": ys[0]}
         other = [d for d in dims if d != xs]
-        if kind == "bar" and other and len({r[names.index(other[0])] for r in rows}) <= 20:
+        repeated_x = len({r[xi] for r in rows}) < len(rows)  # colour only splits bars that share an x
+        if kind == "bar" and other and repeated_x and len({r[names.index(other[0])] for r in rows}) <= 20:
             enc["color"] = {"field": field(other[0]), "type": "nominal", "title": other[0]}
     # several rows per x value (and no colour split): one bar / point per x, summed
     if enc.get("color") is None or len(ys) > 1:
-        xi = names.index(xs)
         if len({r[xi] for r in rows}) < len(rows) and kind != "scatter":
             enc["y"]["aggregate"] = "sum"
             enc["y"]["title"] = f"sum of {ys[0]}" if len(ys) == 1 else "sum"
