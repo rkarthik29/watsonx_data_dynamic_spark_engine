@@ -98,6 +98,11 @@ spark = wxd.connect("iceberg_demo")   # SparkSession with those catalogs (call a
 wxd.connect()                         # checkboxes to pick catalogs (your checked ones are pre-ticked)
 ```
 
+`%%sql` cells run Spark SQL and show the result as a table plus, when it fits, a chart (`--limit`, `--chart`,
+`--x`, `--y`, `--var`, `--no-table`; the DataFrame is kept as `_sql`). With the
+[jupyterlab_wxd](https://github.com/rkarthik29/jupyterlab_wxd) extension (v0.3+, branch `sql-magic` for now) the
+table is sortable and filterable; otherwise it is plain HTML.
+
 Catalog access uses the same Spark conf as jobs (no engine association). The API key comes from
 JupyterLab's environment (`WXD_API_KEY`, set by the app at start, never written to disk); without it the
 kernel asks for it once. A Spark lab is a small standalone cluster: the first running SparkSession takes its

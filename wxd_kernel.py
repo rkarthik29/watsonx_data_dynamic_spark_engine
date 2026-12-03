@@ -340,10 +340,212 @@ class LazySpark:
 
 
 def autostart():
-    """Run by the kernel's IPython startup file: define `spark` for the kernel's catalogs."""
+    """Run by the kernel's IPython startup file: define `spark` for the kernel's catalogs, and %%sql."""
     names = tuple(c for c in os.environ.get("WXD_CONNECT", "").split(",") if c)
     if names:
         _publish(LazySpark(names))
+    register_sql_magic()
+
+
+# ------------------------------------------------------------------ %%sql
+# A cell starting with %%sql runs through spark.sql(). The result is shown as an interactive table (sortable,
+# filterable – rendered by the jupyterlab-wxd extension; a plain HTML table elsewhere) and, when the columns
+# suit one, a chart (Vega-Lite, which JupyterLab renders natively).
+SQL_MIME = "application/vnd.wxd.sqltable+json"
+VEGA_MIME = "application/vnd.vegalite.v5+json"
+SQL_LIMIT = 1000           # rows brought back to the notebook
+MAX_CATEGORIES = 50        # no automatic chart beyond this many distinct x values
+MAX_SERIES = 5             # numeric columns charted together
+_NUMERIC = ("byte", "short", "integer", "long", "float", "double", "decimal")
+_KEY_NAME = __import__("re").compile(r"(^|_)(id|sk|key)$", __import__("re").I)  # numeric keys aren't measures
+
+
+def _kind(type_name: str) -> str:
+    t = type_name.lower()
+    if t.startswith(_NUMERIC):
+        return "number"
+    if t.startswith(("date", "timestamp")):
+        return "temporal"
+    if t.startswith("boolean"):
+        return "boolean"
+    return "string"
+
+
+def _jsonable(v):
+    import datetime as dt
+    import decimal
+
+    if v is None or isinstance(v, (bool, int, str)):
+        return v
+    if isinstance(v, float):
+        return v if v == v and v not in (float("inf"), float("-inf")) else None
+    if isinstance(v, decimal.Decimal):
+        return float(v)
+    if isinstance(v, (dt.date, dt.datetime)):
+        return v.isoformat()
+    if isinstance(v, (bytes, bytearray)):
+        return v.hex()
+    return str(v)
+
+
+def result_payload(columns: list[dict], rows: list, *, truncated: bool = False, limit: int = SQL_LIMIT,
+                   seconds: float | None = None, sql: str | None = None) -> dict:
+    """columns: [{"name", "type": number|string|temporal|boolean}], rows: sequences in column order."""
+    return {"columns": columns, "rows": [[_jsonable(v) for v in r] for r in rows], "truncated": truncated,
+            "limit": limit, "seconds": seconds, "sql": sql}
+
+
+def chart_spec(columns: list[dict], rows: list, kind: str = "auto", x: str | None = None,
+               y: list[str] | None = None) -> dict | None:
+    """A Vega-Lite spec for the result, or None when no chart fits. auto: text x → bar, date/time x → line,
+    two numbers → scatter; skipped for fewer than 2 rows or more than MAX_CATEGORIES categories."""
+    if kind == "none" or not rows:
+        return None
+    names = [c["name"] for c in columns]
+    kinds = {c["name"]: c["type"] for c in columns}
+    dims = [n for n in names if kinds[n] in ("string", "temporal", "boolean")]
+    meas = [n for n in names if kinds[n] == "number" and not _KEY_NAME.search(n)]
+    xs = x or (dims[0] if dims else (meas[0] if len(meas) >= 2 else None))
+    ys = [c for c in (y or [m for m in meas if m != xs][:MAX_SERIES]) if c in kinds]
+    if not xs or xs not in kinds or not ys:
+        return None
+    if kind == "auto":
+        if len(rows) < 2:
+            return None
+        kind = "line" if kinds[xs] == "temporal" else "scatter" if kinds[xs] == "number" else "bar"
+        if kind == "bar" and len({r[names.index(xs)] for r in rows}) > MAX_CATEGORIES:
+            return None
+    field = lambda n: n.replace(".", "\\.")  # noqa: E731 - dots mean nesting in Vega-Lite fields
+    xtype = {"temporal": "temporal", "number": "quantitative"}.get(kinds[xs], "nominal")
+    enc = {"x": {"field": field(xs), "type": xtype, "title": xs}}
+    if xtype == "nominal":
+        enc["x"]["sort"] = None  # keep the query's ORDER BY
+    spec = {"$schema": "https://vega.github.io/schema/vega-lite/v5.json",
+            "data": {"values": [dict(zip(names, [_jsonable(v) for v in r])) for r in rows]},
+            # fixed size: "container" width makes Vega and the notebook output resize each other forever
+            "width": max(320, min(900, 30 * len({r[names.index(xs)] for r in rows}) * (len(ys) if kind == "bar" else 1)))
+            if kind == "bar" else 640, "height": 260,
+            "mark": {"type": {"bar": "bar", "line": "line", "scatter": "point"}.get(kind, "bar"), "tooltip": True}}
+    if kind == "line":
+        spec["mark"]["point"] = True
+    if len(ys) > 1:
+        spec["transform"] = [{"fold": ys, "as": ["column", "value"]}]
+        enc["y"] = {"field": "value", "type": "quantitative", "title": None}
+        enc["color"] = {"field": "column", "type": "nominal", "title": None}
+        if kind == "bar":
+            enc["xOffset"] = {"field": "column"}
+    else:
+        enc["y"] = {"field": field(ys[0]), "type": "quantitative", "title": ys[0]}
+        other = [d for d in dims if d != xs]
+        if kind == "bar" and other and len({r[names.index(other[0])] for r in rows}) <= 20:
+            enc["color"] = {"field": field(other[0]), "type": "nominal", "title": other[0]}
+    # several rows per x value (and no colour split): one bar / point per x, summed
+    if enc.get("color") is None or len(ys) > 1:
+        xi = names.index(xs)
+        if len({r[xi] for r in rows}) < len(rows) and kind != "scatter":
+            enc["y"]["aggregate"] = "sum"
+            enc["y"]["title"] = f"sum of {ys[0]}" if len(ys) == 1 else "sum"
+    spec["encoding"] = enc
+    return spec
+
+
+def _html_table(payload: dict, max_rows: int = 50) -> str:
+    import html
+
+    cols = payload["columns"]
+    head = "".join(f"<th>{html.escape(c['name'])}</th>" for c in cols)
+    body = "".join("<tr>" + "".join(f"<td>{'' if v is None else html.escape(str(v))}</td>" for v in r) + "</tr>"
+                   for r in payload["rows"][:max_rows])
+    more = len(payload["rows"]) - max_rows
+    note = f"<p>{more} more row(s) not shown.</p>" if more > 0 else ""
+    return f"<table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table>{note}"
+
+
+def show_rows(columns: list[dict], rows: list, *, table: bool = True, chart: str = "auto", x: str | None = None,
+              y: list[str] | None = None, truncated: bool = False, limit: int = SQL_LIMIT,
+              seconds: float | None = None, sql: str | None = None):
+    """Display a result as an interactive table and (if one fits) a chart."""
+    from IPython.display import display
+
+    payload = result_payload(columns, rows, truncated=truncated, limit=limit, seconds=seconds, sql=sql)
+    if table:
+        n = len(payload["rows"])
+        display({SQL_MIME: payload, "text/html": _html_table(payload),
+                 "text/plain": f"<{n} row(s){', truncated' if truncated else ''} × {len(columns)} column(s)>"},
+                raw=True)
+    spec = chart_spec(columns, payload["rows"], chart, x, y)
+    if spec:
+        display({VEGA_MIME: spec, "text/plain": "<chart>"}, raw=True)
+
+
+def show(df, limit: int = SQL_LIMIT, **kw):
+    """Show a Spark DataFrame like %%sql does (up to `limit` rows)."""
+    import time
+
+    t0 = time.time()
+    columns = [{"name": f.name, "type": _kind(f.dataType.typeName())} for f in df.schema.fields]
+    rows = [tuple(r) for r in df.limit(limit + 1).collect()]
+    kw.setdefault("seconds", round(time.time() - t0, 2))
+    show_rows(columns, rows[:limit], truncated=len(rows) > limit, limit=limit, **kw)
+
+
+def parse_sql_args(line: str) -> tuple[dict, str]:
+    """'--limit 10 --chart bar SELECT …' -> ({"limit": 10, "chart": "bar", …}, "SELECT …"). Only the leading
+    --options are parsed (option values have no spaces); the SQL after them is left exactly as written."""
+    opts = {"limit": SQL_LIMIT, "chart": "auto", "x": None, "y": None, "var": "_sql", "table": True}
+    rest = (line or "").strip()
+    while rest.startswith("--"):
+        parts = rest.split(None, 1)
+        flag, rest = parts[0][2:], (parts[1] if len(parts) > 1 else "")
+        if flag == "no-table":
+            opts["table"] = False
+            continue
+        parts = rest.split(None, 1)
+        if flag not in ("limit", "chart", "x", "y", "var") or not parts:
+            raise ValueError(f"%%sql: unknown or incomplete option --{flag} (use --limit N, --chart auto|bar|line|"
+                             "scatter|none, --x col, --y col[,col], --var name, --no-table)")
+        val, rest = parts[0], (parts[1] if len(parts) > 1 else "")
+        opts[flag] = int(val) if flag == "limit" else val.split(",") if flag == "y" else val
+    if opts["chart"] not in ("auto", "bar", "line", "scatter", "none"):
+        raise ValueError("%%sql: --chart must be auto, bar, line, scatter or none")
+    return opts, rest.strip()
+
+
+def sql(line: str = "", cell: str | None = None):
+    """%%sql (cell) / %sql (line): run Spark SQL, show the result, keep the DataFrame as _sql (or --var)."""
+    import time
+
+    opts, rest = parse_sql_args(line)
+    query = ((cell or "") if cell is not None else rest).strip()
+    if not query:
+        raise ValueError("%%sql: no SQL given")
+    ns = _user_ns() or {}
+    spark = ns.get("spark")
+    if spark is None:
+        raise RuntimeError("No `spark` in this notebook – run spark = wxd.connect('<catalog>') first.")
+    t0 = time.time()
+    df = spark.sql(query)
+    ns[opts["var"]] = df
+    if not df.schema.fields:  # DDL / DML: nothing to show
+        print(f"OK ({time.time() - t0:.1f}s)")
+        return None
+    columns = [{"name": f.name, "type": _kind(f.dataType.typeName())} for f in df.schema.fields]
+    rows = [tuple(r) for r in df.limit(opts["limit"] + 1).collect()]
+    show_rows(columns, rows[:opts["limit"]], table=opts["table"], chart=opts["chart"], x=opts["x"], y=opts["y"],
+              truncated=len(rows) > opts["limit"], limit=opts["limit"], seconds=round(time.time() - t0, 2),
+              sql=query)
+    return None
+
+
+def register_sql_magic():
+    try:
+        from IPython import get_ipython
+
+        ip = get_ipython()
+        if ip is not None:
+            ip.register_magic_function(sql, "line_cell", "sql")
+    except Exception:  # noqa: BLE001 - not in IPython
+        pass
 
 
 # ------------------------------------------------------------------ sidebar panel
