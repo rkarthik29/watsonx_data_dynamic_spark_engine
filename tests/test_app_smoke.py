@@ -472,6 +472,11 @@ def test_batch_submits_one_job_per_template():
         at.run()
         assert not at.exception, at.exception
         ms = next(m for m in at.multiselect if m.key == "batch_templates")
+        assert not any(o.startswith("TPC-DS:") for o in ms.options), "all-in-one template offered in batch"
+        next(b for b in at.button if b.label.startswith("Select all") and "TPC-DS" in b.label).click()
+        at.run()
+        ms = next(m for m in at.multiselect if m.key == "batch_templates")
+        assert len(ms.value) == 6 and all(v.startswith("TPC-DS Q") for v in ms.value), ms.value
         q3 = next(o for o in ms.options if o.startswith("TPC-DS Q3"))
         q5 = next(o for o in ms.options if o.startswith("TPC-DS Q5"))
         ms.set_value([q3, q5])

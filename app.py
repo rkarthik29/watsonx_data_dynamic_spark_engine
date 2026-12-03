@@ -836,11 +836,20 @@ def submit_job(eng: dict):
     app_path, code, code_cfg, runner, delivery = "", "", None, None, None
     picks: list[str] = []
     if batch:
-        picks = st.multiselect(
-            "Templates to submit", list(spark_templates.TEMPLATES), key="batch_templates",
+        # one query per job: the all-in-one TPC-DS template is left out here
+        options = [t for t in spark_templates.TEMPLATES if not t.startswith("TPC-DS:")]
+        tpcds = [t for t in options if t.startswith("TPC-DS Q")]
+
+        def select_all_tpcds():
+            ss["batch_templates"] = tpcds
+
+        b1, b2 = st.columns([4, 1.4], vertical_alignment="bottom")
+        picks = b1.multiselect(
+            "Templates to submit (one job each)", options, key="batch_templates",
             placeholder="Choose one or more template jobs",
-            help="Each becomes its own application. The TPC-DS jobs run against the first checked catalog, "
-                 f"schema `{spark_templates.TPCDS_SCHEMA}`.")
+            help="Each becomes its own application, so each query's resource use shows separately. The TPC-DS "
+                 f"jobs run against the first checked catalog, schema `{spark_templates.TPCDS_SCHEMA}`.")
+        b2.button(f"Select all {len(tpcds)} TPC-DS queries", on_click=select_all_tpcds, width="stretch")
         code = spark_templates.TEMPLATES[picks[0]] if picks else ""
         delivery = "Inline in the request"
         cfg = conn.get("code_bucket") or {}
