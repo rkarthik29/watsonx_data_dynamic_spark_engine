@@ -188,6 +188,17 @@ TPCDS_TITLES = {
     "q21": "warehouse inventory change around 2000-03-11",
 }
 
+# Q4, Q6–Q12, Q14a/b, Q15–Q20 (from Apache Spark's TPC-DS suite) – together Q1–Q21, in query order
+from tpcds_extra import EXTRA_QUERIES, EXTRA_TITLES  # noqa: E402
+
+
+def _qkey(q: str) -> tuple[int, str]:
+    return int(q[1:].rstrip("ab")), q[-1] if q[-1] in "ab" else ""
+
+
+TPCDS_QUERIES = dict(sorted({**TPCDS_QUERIES, **EXTRA_QUERIES}.items(), key=lambda kv: _qkey(kv[0])))
+TPCDS_TITLES = {q: {**TPCDS_TITLES, **EXTRA_TITLES}[q] for q in TPCDS_QUERIES}
+
 _HEADER = '''"""{title}
 
 Runs against the first catalog checked in the app (passed as spark.wxd.catalog),
@@ -228,7 +239,7 @@ spark.stop()
 
 def _all() -> str:
     body = ",\n".join(f'    "{q}": """{TPCDS_QUERIES[q].rstrip()}\n"""' for q in TPCDS_QUERIES)
-    return _HEADER.format(title="TPC-DS Q1, Q2, Q3, Q5, Q13, Q21 in one job, with a timing summary",
+    return _HEADER.format(title=f"TPC-DS {', '.join(q.upper() for q in TPCDS_QUERIES)} in one job, with a timing summary",
                           schema=TPCDS_SCHEMA) + f'''
 QUERIES = {{
 {body},
@@ -255,6 +266,6 @@ spark.stop()
 
 
 TEMPLATES: dict[str, str] = {"Catalog explorer (list namespaces)": SPARK_TEMPLATE}
-TEMPLATES["TPC-DS: all six queries (Q1, Q2, Q3, Q5, Q13, Q21)"] = _all()
+TEMPLATES[f"TPC-DS: all {len(TPCDS_QUERIES)} queries (Q1–Q21) in one job"] = _all()
 for _q in TPCDS_QUERIES:
     TEMPLATES[f"TPC-DS {_q.upper()}: {TPCDS_TITLES[_q]}"] = _single(_q)

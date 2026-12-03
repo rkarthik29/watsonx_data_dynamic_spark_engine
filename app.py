@@ -1041,7 +1041,7 @@ def submit_job(eng: dict):
 
 def template_job_name(template: str) -> str:
     """"TPC-DS Q5: sales, …" -> "tpcds-q5"; "TPC-DS: all six …" -> "tpcds-all"; others: first words."""
-    m = re.match(r"TPC-DS (Q\d+)", template)
+    m = re.match(r"TPC-DS (Q\d+[AB]?)", template)
     if m:
         return f"tpcds-{m.group(1).lower()}"
     if template.startswith("TPC-DS"):
@@ -1257,6 +1257,132 @@ def apps_list(eng: dict):
             st.rerun()  # pop-ups are drawn by the full page, not by this fragment
     st.caption(f"Updated {time.strftime('%H:%M:%S')}" + (" · refreshing automatically while jobs are active"
                                                         if now_active else ""))
+    query_timings(eng, apps)
+
+
+# ------------------------------------------------------------------ TPC-DS timings
+TPCDS_APP = re.compile(r"^tpcds-(q\d+[ab]?)-", re.I)
+QUERY_TIME = re.compile(r"TPC-DS (Q\d+[AB]?) finished in ([\d.]+)s")
+BATCH_GAP_SECONDS = 300  # submissions further apart than this start a new batch
+
+
+def _ts(v):
+    import datetime as dt
+    try:
+        return dt.datetime.fromisoformat(str(v).replace("Z", "+00:00")) if v else None
+    except ValueError:
+        return None
+
+
+def _qorder(q: str) -> tuple[int, str]:
+    return int(re.sub(r"\D", "", q) or 0), q[-1] if q[-1] in "ab" else ""
+
+
+def tpcds_batches(apps: list[dict]) -> list[list[dict]]:
+    """TPC-DS template jobs (named tpcds-<query>-<timestamp>) grouped into batches, newest first."""
+    jobs = []
+    for a in apps:
+        name = (a.get("application_details") or {}).get("name") or a.get("spark_application_name") or ""
+        m = TPCDS_APP.match(name)
+        sub = _ts(a.get("submission_time") or a.get("creation_time"))
+        if m and sub:
+            jobs.append({"app": a, "query": m.group(1).lower(), "submitted": sub, "name": name})
+    jobs.sort(key=lambda j: j["submitted"])
+    batches: list[list[dict]] = []
+    for j in jobs:
+        if batches and (j["submitted"] - batches[-1][-1]["submitted"]).total_seconds() <= BATCH_GAP_SECONDS:
+            batches[-1].append(j)
+        else:
+            batches.append([j])
+    return batches[::-1]
+
+
+def query_timings(eng: dict, apps: list[dict]):
+    """How long each TPC-DS query job took: waiting for resources (submitted → started) and running
+    (started → finished), from the applications API; optionally split into Spark start-up and the query
+    itself, using the time each job prints ("TPC-DS Q5 finished in 12.3s")."""
+    import datetime as dt
+
+    import altair as alt
+
+    batches = tpcds_batches(apps)
+    if not batches:
+        return
+    eid = wxd.engine_id(eng)
+    with st.expander("⏱ Query timings", expanded=True):
+        def label(i):
+            b = batches[i]
+            done = sum(str(j["app"].get("state")).lower() in ("finished", "failed", "stopped", "killed") for j in b)
+            return f"{b[0]['submitted']:%Y-%m-%d %H:%M} UTC · {len(b)} quer{'y' if len(b) == 1 else 'ies'} · {done} done"
+        c1, c2 = st.columns([3, 2], vertical_alignment="bottom")
+        pick = c1.selectbox("Batch", range(len(batches)), format_func=label, key=f"qt_batch::{eid}")
+        split = c2.toggle("Split out the query time", key=f"qt_split::{eid}",
+                          help="Reads each finished job's output for the time the query itself took (printed by the "
+                               "template), so the bar shows Spark start-up and the query separately. One log read "
+                               "per job, kept for later.")
+        now = dt.datetime.now(dt.timezone.utc)
+        rows, bars = [], []
+        for j in sorted(batches[pick], key=lambda j: _qorder(j["query"])):
+            a, q = j["app"], j["query"].upper()
+            state = str(a.get("state") or "").lower()
+            start = _ts(a.get("start_time"))
+            end = _ts(a.get("end_time") or a.get("finish_time") or a.get("failed_time"))
+            waiting = ((start or end or now) - j["submitted"]).total_seconds()
+            running = ((end or now) - start).total_seconds() if start else 0.0
+            query_s = None
+            if split and start and end and state == "finished":
+                key = f"qtime::{a.get('id')}"
+                if key not in ss:
+                    ss[key] = None
+                    try:
+                        bucket, endpoint = engine_home(eng)
+                        res = wxd_storage.driver_log(client, endpoint, bucket, eid, a.get("id")) if endpoint else None
+                        m = QUERY_TIME.search(res[1]) if res else None
+                        ss[key] = float(m.group(2)) if m else None
+                    except Exception:  # noqa: BLE001 - the bar just isn't split
+                        pass
+                query_s = ss.get(key)
+            rows.append({"Query": q, "State": state_badge(state), "Waiting (s)": round(waiting),
+                         "Running (s)": round(running), "Query only (s)": round(query_s, 1) if query_s else None,
+                         "Total (s)": round(waiting + running), "CPU hours": a.get("cpu_hours_used"),
+                         "Application": j["name"]})
+            parts = [("waiting for resources", waiting)]
+            if query_s is not None and query_s <= running:
+                parts += [("Spark start-up & other", running - query_s), ("query", query_s)]
+            else:
+                parts += [("running" + (" (so far)" if state not in ("finished", "failed") else ""), running)]
+            bars += [{"Query": q, "Phase": ph, "Seconds": round(sec, 1), "Order": n, "State": state}
+                     for n, (ph, sec) in enumerate(parts)]
+
+        df = pd.DataFrame(rows)
+        first = min(j["submitted"] for j in batches[pick])
+        ends = [_ts(j["app"].get("end_time") or j["app"].get("finish_time") or j["app"].get("failed_time"))
+                for j in batches[pick]]
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Queries", len(rows))
+        if all(ends):
+            m2.metric("Batch wall-clock", f"{(max(ends) - first).total_seconds() / 60:.1f} min",
+                      help="First submission to last finish")
+        slow = max(rows, key=lambda r: r["Running (s)"])
+        m3.metric("Slowest (running)", f"{slow['Query']} · {slow['Running (s)']} s")
+        m4.metric("CPU hours", f"{sum(r['CPU hours'] or 0 for r in rows):.3f}")
+
+        colors = {"waiting for resources": "#c6c6c6", "Spark start-up & other": "#8ab4f8", "query": "#1a73e8",
+                  "running": "#1a73e8", "running (so far)": "#f9ab00"}
+        phases = [p for p in colors if p in {b["Phase"] for b in bars}]
+        chart = alt.Chart(pd.DataFrame(bars)).mark_bar().encode(
+            y=alt.Y("Query:N", sort=[r["Query"] for r in rows], title=None),
+            x=alt.X("sum(Seconds):Q", title="seconds"),
+            color=alt.Color("Phase:N", scale=alt.Scale(domain=phases, range=[colors[p] for p in phases]),
+                            legend=alt.Legend(orient="bottom", title=None)),
+            order=alt.Order("Order:Q"),
+            tooltip=["Query", "Phase", "Seconds", "State"],
+        ).properties(height=max(26 * len(rows), 120))
+        st.altair_chart(chart, width="stretch")
+        st.caption("Waiting = submitted → started (queued for resources). Running = started → finished, including "
+                   "Spark start-up" + ("; the darker part is the query itself, as timed by the job."
+                                       if split else ". Turn on *Split out the query time* to see the query alone."))
+        st.dataframe(df, hide_index=True, width="stretch")
 
 
 STATE_ICONS = {"finished": "✅", "failed": "❌", "running": "🏃", "accepted": "⏳", "waiting": "⏳",

@@ -476,7 +476,8 @@ def test_batch_submits_one_job_per_template():
         next(b for b in at.button if b.label.startswith("Select all") and "TPC-DS" in b.label).click()
         at.run()
         ms = next(m for m in at.multiselect if m.key == "batch_templates")
-        assert len(ms.value) == 6 and all(v.startswith("TPC-DS Q") for v in ms.value), ms.value
+        assert len(ms.value) == 22 and all(v.startswith("TPC-DS Q") for v in ms.value), ms.value
+        assert any(v.startswith("TPC-DS Q14A") for v in ms.value) and any(v.startswith("TPC-DS Q21") for v in ms.value)
         q3 = next(o for o in ms.options if o.startswith("TPC-DS Q3"))
         q5 = next(o for o in ms.options if o.startswith("TPC-DS Q5"))
         ms.set_value([q3, q5])
@@ -505,6 +506,61 @@ def test_batch_submits_one_job_per_template():
         assert c["application_details"]["arguments"][1:] == ["iceberg_demo"]
 
 
+def test_query_timings_chart():
+    """Applications: TPC-DS jobs of one batch are charted as waiting (submit → start) + running (start → end)."""
+    from streamlit.testing.v1 import AppTest
+
+    def js_eval(js_expressions="", key=None, **_):
+        return json.dumps({"list": json.dumps([CONN]), "old": None}) if key == "ls_load" else None
+
+    def app(i, q, sub, start, end, state="finished"):
+        return {"id": f"app-{i}", "state": state, "spark_application_name": f"tpcds-{q}-261203-1004{i:02d}",
+                "submission_time": sub, "start_time": start, "end_time": end, "cpu_hours_used": 0.05}
+    apps = [
+        app(1, "q1", "2026-12-03T15:04:09Z", "2026-12-03T15:04:43Z", "2026-12-03T15:05:48Z"),   # wait 34, run 65
+        app(2, "q14a", "2026-12-03T15:04:12Z", "2026-12-03T15:06:12Z", "2026-12-03T15:08:12Z"), # wait 120, run 120
+        app(3, "q2", "2026-12-03T15:04:15Z", "2026-12-03T15:04:46Z", "2026-12-03T15:05:50Z"),   # wait 31, run 64
+        app(4, "q1", "2026-12-02T10:00:00Z", "2026-12-02T10:00:30Z", "2026-12-02T10:01:30Z"),   # an older batch
+        {"id": "other", "state": "finished", "spark_application_name": "karthikn-job-261203", "submission_time": "2026-12-03T15:04:20Z"},
+    ]
+    patches = [
+        mock.patch("streamlit_js_eval.streamlit_js_eval", side_effect=js_eval),
+        mock.patch.object(wxd.WxdClient, "token", return_value="tok"),
+        mock.patch.object(wxd.WxdClient, "identity", return_value={"email": "a@b.c"}),
+        mock.patch.object(wxd.WxdClient, "list_catalogs", return_value=[CATALOG]),
+        mock.patch.object(wxd.WxdClient, "list_storage", return_value=STORAGE),
+        mock.patch.object(wxd.WxdClient, "list_spark_engines", return_value=[ENGINE]),
+        mock.patch.object(wxd.WxdClient, "list_presto_engines", return_value=[]),
+        mock.patch.object(wxd.WxdClient, "list_tshirt_sizes", return_value=[{"label": "b-2-4", "core": 1, "memory": 4, "type": "balanced"}]),
+        mock.patch.object(wxd.WxdClient, "list_query_servers", return_value=[]),
+        mock.patch.object(wxd.WxdClient, "list_labs", return_value=[]),
+        mock.patch.object(wxd.WxdClient, "list_applications", return_value=apps),
+        mock.patch.object(wxd.WxdClient, "list_capacities", return_value=DEFAULT_OD),
+        mock.patch.object(wxd.WxdClient, "list_flavors", return_value=[]),
+        mock.patch.object(wxd.WxdClient, "engine_metrics", return_value={}),
+    ]
+    for p in patches:
+        p.start()
+    try:
+        at = AppTest.from_file(os.path.join(ROOT, "app.py"), default_timeout=60)
+        at.run()
+        assert not at.exception, at.exception
+        batch = next(sb for sb in at.selectbox if (sb.key or "").startswith("qt_batch::"))
+        assert len(batch.options) == 2 and "3 queries" in batch.options[0], batch.options
+        table = next(df.value for df in at.dataframe if "Waiting (s)" in df.value.columns)
+        got = {r["Query"]: (r["Waiting (s)"], r["Running (s)"]) for _, r in table.iterrows()}
+        assert got == {"Q1": (34, 65), "Q2": (31, 64), "Q14A": (120, 120)}, got
+        assert list(table["Query"]) == ["Q1", "Q2", "Q14A"], list(table["Query"])  # query order
+        def walk(node):
+            yield node
+            for ch in getattr(node, "children", {}).values() if isinstance(getattr(node, "children", None), dict) else []:
+                yield from walk(ch)
+        assert any(getattr(n, "type", "") == "vega_lite_chart" for n in walk(at._tree)), "no chart rendered"
+    finally:
+        for p in patches:
+            p.stop()
+
+
 if __name__ == "__main__":
     test_conf_helpers()
     test_app_spark_tab_payload()
@@ -519,5 +575,6 @@ if __name__ == "__main__":
     test_delete_engine_confirms_and_reports()
     test_job_sizes_are_valid_pairs()
     test_batch_submits_one_job_per_template()
+    test_query_timings_chart()
     test_clicking_application_row_opens_details()
     print("all passed")
