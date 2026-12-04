@@ -561,6 +561,72 @@ def test_query_timings_chart():
             p.stop()
 
 
+def test_password_gate_and_shared_connection():
+    """APP_PASSWORD blocks the app until entered; WXD_SHARED_* adds a connection whose key never
+    goes to browser storage, next to the visitor's own saved connections."""
+    from streamlit.testing.v1 import AppTest
+
+    saved = []
+
+    def js_eval(js_expressions="", key=None, **_):
+        if key == "ls_load":
+            return json.dumps({"list": json.dumps([CONN]), "old": None})
+        if key and key.startswith("ls_save"):
+            saved.append(js_expressions)
+        return None
+
+    env = {"APP_PASSWORD": "pw-123", "WXD_SHARED_API_KEY": "SHAREDKEY999",
+           "WXD_SHARED_CRN": CRN, "WXD_SHARED_NAME": "training"}
+    patches = [
+        mock.patch.dict(os.environ, env),
+        mock.patch("streamlit_js_eval.streamlit_js_eval", side_effect=js_eval),
+        mock.patch.object(wxd.WxdClient, "token", return_value="tok"),
+        mock.patch.object(wxd.WxdClient, "identity", return_value={"email": "a@b.c"}),
+        mock.patch.object(wxd.WxdClient, "list_catalogs", return_value=[CATALOG]),
+        mock.patch.object(wxd.WxdClient, "list_storage", return_value=STORAGE),
+        mock.patch.object(wxd.WxdClient, "list_spark_engines", return_value=[ENGINE]),
+        mock.patch.object(wxd.WxdClient, "list_presto_engines", return_value=[]),
+        mock.patch.object(wxd.WxdClient, "list_query_servers", return_value=[]),
+        mock.patch.object(wxd.WxdClient, "list_labs", return_value=[]),
+        mock.patch.object(wxd.WxdClient, "list_applications", return_value=[]),
+        mock.patch.object(wxd.WxdClient, "list_capacities", return_value=DEFAULT_OD),
+        mock.patch.object(wxd.WxdClient, "list_flavors", return_value=[]),
+    ]
+    for p in patches:
+        p.start()
+    try:
+        at = AppTest.from_file(os.path.join(ROOT, "app.py"), default_timeout=60)
+        at.run()
+        assert not at.exception, at.exception
+        assert not at.selectbox, "app visible before the password"
+        at.text_input[0].input("wrong")
+        at.button[0].click()
+        at.run()
+        assert any("Wrong password" in e.value for e in at.error)
+        assert not at.selectbox
+        at.text_input[0].input("pw-123")
+        at.button[0].click()
+        at.run()
+        assert not at.exception, at.exception
+        conn = next(sb for sb in at.selectbox if sb.key == "conn_select")
+        assert conn.options[:2] == ["training", "test"], conn.options
+        assert conn.value == "training"
+        assert not any(b.label == "Remove this connection" for b in at.button), "shared one is removable"
+        # removing the visitor's own connection saves to the browser – without the shared key
+        conn.select("test")
+        at.run()
+        next(b for b in at.button if b.label == "Remove this connection").click()
+        at.run()
+        at.run()
+        assert not at.exception, at.exception
+        assert saved, "nothing saved"
+        assert "SHAREDKEY999" not in saved[-1] and "training" not in saved[-1], saved[-1]
+        assert next(sb for sb in at.selectbox if sb.key == "conn_select").options[0] == "training"
+    finally:
+        for p in patches:
+            p.stop()
+
+
 if __name__ == "__main__":
     test_conf_helpers()
     test_app_spark_tab_payload()
@@ -577,4 +643,5 @@ if __name__ == "__main__":
     test_batch_submits_one_job_per_template()
     test_query_timings_chart()
     test_clicking_application_row_opens_details()
+    test_password_gate_and_shared_connection()
     print("all passed")

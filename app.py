@@ -16,7 +16,9 @@ Run:  streamlit run app.py
 from __future__ import annotations
 
 import copy
+import hmac
 import json
+import os
 import re
 import time
 
@@ -59,6 +61,53 @@ for k, v in {
     "ls_seq": 0,
 }.items():
     ss.setdefault(k, v)
+
+
+# ============================================================ deployment settings
+# Set as environment variables (e.g. from an IBM Code Engine secret) – never commit them.
+#   APP_PASSWORD           if set, everyone must enter it before seeing the app
+#   WXD_SHARED_API_KEY     with WXD_SHARED_CRN: a connection offered to every visitor; the key stays on
+#   WXD_SHARED_CRN         the server (it is never sent to the browser) and every call runs as its owner
+#   WXD_SHARED_NAME        name shown in the connection list (default "shared demo")
+#   WXD_SHARED_BASE_URL    optional API base URL override
+#   WXD_SHARED_RUNNER_PATH optional s3a:// path of runner.py for the shared connection
+def password_gate() -> None:
+    expected = os.environ.get("APP_PASSWORD", "")
+    if not expected or ss.get("_authed"):
+        return
+    _, mid, _ = st.columns([1, 1.2, 1])
+    with mid, st.form("login"):
+        st.subheader("⚡ watsonx.data — Dynamic Spark")
+        given = st.text_input("Password", type="password")
+        if st.form_submit_button("Enter", type="primary", width="stretch"):
+            if hmac.compare_digest(given.encode(), expected.encode()):
+                ss["_authed"] = True
+                st.rerun()
+            time.sleep(1)  # slow down guessing
+            st.error("Wrong password.")
+    st.stop()
+
+
+def shared_connection() -> dict | None:
+    key = os.environ.get("WXD_SHARED_API_KEY", "").strip()
+    crn = os.environ.get("WXD_SHARED_CRN", "").strip()
+    if not (key and crn):
+        return None
+    return {"name": os.environ.get("WXD_SHARED_NAME", "").strip() or "shared demo",
+            "api_key": key, "crn": crn, "shared": True,
+            "base_url": os.environ.get("WXD_SHARED_BASE_URL", "").strip().rstrip("/"),
+            "runner_path": os.environ.get("WXD_SHARED_RUNNER_PATH", "").strip()}
+
+
+def with_shared(conns: list[dict]) -> list[dict]:
+    """The shared connection (a fresh copy per visitor) first, then the visitor's own."""
+    shared = shared_connection()
+    if not shared:
+        return conns
+    return [shared] + [c for c in conns if c["name"] != shared["name"] and not c.get("shared")]
+
+
+password_gate()
 
 
 # =================================================================== helpers
@@ -131,7 +180,7 @@ def cached(key: str, loader, refresh: bool = False):
 # ============================================================ browser storage
 def queue_save() -> None:
     ss.ls_seq += 1
-    ss["_ls_pending"] = json.dumps(ss.connections)
+    ss["_ls_pending"] = json.dumps([c for c in ss.connections if not c.get("shared")])  # shared key stays here
 
 
 def browser_sync() -> None:
@@ -158,7 +207,7 @@ def browser_sync() -> None:
     if raw is None:  # component hasn't reported back yet
         st.caption("Loading saved connections from this browser…")
         if st.button("Continue without saved connections"):
-            ss.connections = []
+            ss.connections = with_shared([])
             st.rerun()
         st.stop()
 
@@ -173,7 +222,7 @@ def browser_sync() -> None:
                 migrated = True
     except (TypeError, ValueError):
         conns = []
-    ss.connections = [c for c in conns if isinstance(c, dict) and c.get("name")]
+    ss.connections = with_shared([c for c in conns if isinstance(c, dict) and c.get("name")])
     ss.active = ss.connections[0]["name"] if ss.connections else None
     if migrated:
         queue_save()
@@ -256,7 +305,10 @@ with top_r:
             st.markdown(f"**{conn['name']}**")
             st.caption(f"CRN `…{conn['crn'][-36:]}`")
             st.caption(f"URL `{get_client(conn).base_url}`")
-            if st.button("Remove this connection", type="primary"):
+            if conn.get("shared"):
+                st.caption("Shared connection set up by the host – everyone using it acts as the same "
+                           "IBM Cloud identity. Add your own connection to use your own access.")
+            elif st.button("Remove this connection", type="primary"):
                 ss.connections = [c for c in ss.connections if c["name"] != ss.active]
                 ss.clients.pop(ss.active, None)
                 ss.cache.pop(ss.active, None)

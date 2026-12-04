@@ -17,6 +17,59 @@ streamlit run app.py
 
 Optional env vars to prefill the sidebar: `WXD_INSTANCE_CRN`, `WXD_BASE_URL`.
 
+## Deploy to IBM Cloud Code Engine
+
+The repo has a `Dockerfile`, so Code Engine can build and run it straight from GitHub. **Credentials are
+never in the repo or the image**: they come from environment variables that you keep in a Code Engine secret.
+
+| Variable | What it does |
+|---|---|
+| `APP_PASSWORD` | Everyone must enter this password before they see the app (leave unset for no password) |
+| `WXD_SHARED_API_KEY` + `WXD_SHARED_CRN` | A ready-made connection offered to every visitor. The key stays on the server (it never reaches the browser), and every call made through it runs as the key's owner. Visitors can still add their own connection. |
+| `WXD_SHARED_NAME` | Its name in the connection list (default `shared demo`) |
+| `WXD_SHARED_BASE_URL` | Optional API URL override (normally worked out from the CRN's region) |
+| `WXD_SHARED_RUNNER_PATH` | Optional `s3a://…/runner.py` for the shared connection, so editor code runs without setup |
+
+With the IBM Cloud CLI (`ibmcloud plugin install code-engine` once):
+
+```bash
+ibmcloud target -r eu-gb -g Default            # region / resource group for the app
+ibmcloud ce project create --name wxd-demo     # or: ibmcloud ce project select --name <existing>
+
+# the secret – type the real values here, never commit them
+ibmcloud ce secret create --name wxd-demo-env \
+  --from-literal APP_PASSWORD='<password>' \
+  --from-literal WXD_SHARED_API_KEY='<IBM Cloud API key>' \
+  --from-literal WXD_SHARED_CRN='crn:v1:bluemix:public:lakehouse:…::' \
+  --from-literal WXD_SHARED_NAME='training'
+
+ibmcloud ce application create --name wxd-dynamic-spark \
+  --build-source https://github.com/rkarthik29/watsonx_data_dynamic_spark_engine \
+  --build-strategy dockerfile \
+  --env-from-secret wxd-demo-env \
+  --port 8080 --cpu 1 --memory 4G \
+  --min-scale 1 --max-scale 1 --request-timeout 600
+
+ibmcloud ce application get --name wxd-dynamic-spark --output url   # the https URL to share
+```
+
+In the console it's the same: **Code Engine → Projects → your project → Applications → Create**, then choose
+*Source code*, paste the repo URL, keep the Dockerfile build strategy, set the listening port to **8080**, and
+under *Environment variables* add a reference to the full secret.
+
+Notes:
+
+- Keep `--max-scale 1`. Each visitor's session lives in that one instance's memory, so a second instance
+  would break sessions. `--min-scale 1` keeps it warm during a session; set it to 0 afterwards so it stops
+  costing money while nobody uses it.
+- To pick up new commits: `ibmcloud ce application update --name wxd-dynamic-spark --rebuild`.
+- To change the password or key: `ibmcloud ce secret update --name wxd-demo-env --from-literal …`, then
+  `ibmcloud ce application update --name wxd-dynamic-spark` to restart with it.
+- Everyone using the shared connection **acts as the key's owner**, with that identity's full rights, including
+  creating or deleting engines and capacity (which costs money). For a public session, use a **service ID**
+  API key that has only the access visitors need, rather than a personal key, and delete the key afterwards.
+- Run it locally the same way: `docker build -t wxd-demo . && docker run -p 8080:8080 -e APP_PASSWORD=… wxd-demo`.
+
 ## Layout
 
 ```
@@ -158,7 +211,7 @@ Under **Catalog / metastore settings** you can:
 ## Security notes
 
 - Connections (including API keys) are saved in each user's own browser `localStorage`, never on the
-  server. Anyone with access to that browser profile can read them; remove a connection via ⚙️.
+  server. The one exception is the optional shared connection (`WXD_SHARED_*`), which stays on the server. Anyone with access to that browser profile can read them; remove a connection via ⚙️.
 - The app deliberately uses no `st.cache_*`, because those caches are shared across all users of a server.
 - The UI masks secrets, but when **Pass metastore credentials** is on, the key is sent in the application
   conf and stored with the application in watsonx.data. For production, use engine catalog association

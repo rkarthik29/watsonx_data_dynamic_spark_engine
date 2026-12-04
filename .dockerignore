@@ -1,0 +1,17 @@
+.git
+.venv
+__pycache__
+*.pyc
+.pytest_cache
+.ipynb_checkpoints
+*.ipynb
+tests
+echo *
+apikey*.json
+*.env
+.streamlit/secrets.toml
+cbr_*
+jupyterlab-wxd
+jupyterlab_wxd
+architecture.pdf
+.DS_Store
