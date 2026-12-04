@@ -7,15 +7,51 @@ A self-service app that lets each user, with **their own IBM Cloud API key**:
 3. **Submit a Spark application** to the chosen engine, with the selected catalog(s) **injected into the job's Spark conf**
 4. Track and stop applications
 
-## Run
+## Run it on your machine
+
+You need an IBM Cloud API key and the CRN of a watsonx.data instance you can use (watsonx.data console →
+instance details). You enter both in the app once it's running; nothing needs to be configured first.
+
+### With Docker (easiest)
 
 ```bash
+git clone https://github.com/rkarthik29/watsonx_data_dynamic_spark_engine.git
+cd watsonx_data_dynamic_spark_engine
+docker build -t wxd-demo .
+docker run --rm -p 8080:8080 wxd-demo
+```
+
+Open http://localhost:8080 and click **➕ Add new connection** (top right) to enter your API key and CRN.
+They are saved in your browser only, so you won't need to retype them next time.
+
+To start the app with a connection already there, and optionally behind a password (useful when you're
+running it for other people), pass the same environment variables described under
+[Deploy to IBM Cloud Code Engine](#deploy-to-ibm-cloud-code-engine):
+
+```bash
+docker run --rm -p 8080:8080 \
+  -e WXD_SHARED_API_KEY='<IBM Cloud API key>' \
+  -e WXD_SHARED_CRN='crn:v1:bluemix:public:lakehouse:…::' \
+  -e APP_PASSWORD='<password>' \
+  wxd-demo
+```
+
+If port 8080 is taken, use another one on your side, for example `-p 8501:8080` and http://localhost:8501.
+
+### Without Docker
+
+Needs Python 3.12 or newer.
+
+```bash
+git clone https://github.com/rkarthik29/watsonx_data_dynamic_spark_engine.git
+cd watsonx_data_dynamic_spark_engine
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 streamlit run app.py
 ```
 
-Optional env vars to prefill the sidebar: `WXD_INSTANCE_CRN`, `WXD_BASE_URL`.
+It opens http://localhost:8501. The same `WXD_SHARED_*` and `APP_PASSWORD` variables work here too
+(`export` them before `streamlit run`).
 
 ## Deploy to IBM Cloud Code Engine
 
@@ -68,7 +104,6 @@ Notes:
 - Everyone using the shared connection **acts as the key's owner**, with that identity's full rights, including
   creating or deleting engines and capacity (which costs money). For a public session, use a **service ID**
   API key that has only the access visitors need, rather than a personal key, and delete the key afterwards.
-- Run it locally the same way: `docker build -t wxd-demo . && docker run -p 8080:8080 -e APP_PASSWORD=… wxd-demo`.
 
 ## Layout
 
