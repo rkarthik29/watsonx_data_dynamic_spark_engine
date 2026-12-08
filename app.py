@@ -879,8 +879,9 @@ def plan_capacity(eid: str, request: tuple[int, float], mode: str):
 
 def auto_engine_body() -> dict:
     """A new engine for Auto submit: Spark 3.5, the first registered storage as home, default on-demand capacity."""
-    storage = cached("storage", client.list_storage)
-    home = next((n for n in (wxd.storage_name(s) for s in storage) if n), None)
+    storage = cached("storage", client.list_storage, refresh=True)
+    home = next((wxd.storage_name(s) for s in storage if wxd.storage_name(s)
+                 and str(s.get("state") or s.get("status") or "active").lower() == "active"), None)
     if not home:
         raise WxdError("No registered storage to use as the new engine's home – create an engine with ➕ New engine")
     return wxd.engine_payload(f"{user_slug}-auto-{time.strftime('%m%d-%H%M')}", "3.5", home, owner=user_slug)
@@ -1241,6 +1242,8 @@ def capacity_label(cap: dict | None, names: dict) -> str:
 
 
 def open_dialog(kind: str, **kw):
+    if kind in ("new_engine", "auto_submit"):
+        cache().pop("storage", None)  # storage registrations change (e.g. a bucket re-registered): fetch fresh
     ss["_spark_dlg"] = {"kind": kind, **kw}
 
 
