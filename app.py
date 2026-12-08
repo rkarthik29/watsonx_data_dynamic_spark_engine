@@ -398,7 +398,8 @@ def dedicated_cost(flavor: str, min_nodes: int, max_nodes: int) -> str:
 
 def create_engine_form():
     storage = cached("storage", client.list_storage)
-    storage_names = [n for n in (wxd.storage_name(s) for s in storage) if n]
+    # value: the bucket (what engine_home needs); shown with the registration's name when that differs
+    homes = {wxd.storage_bucket(s): wxd.storage_name(s) for s in storage if wxd.storage_bucket(s)}
 
     f1, f2 = st.columns(2)
     display_name = f1.text_input("Engine name", value=f"{user_slug}-spark")
@@ -447,8 +448,9 @@ def create_engine_form():
             st.caption(" · ".join(parts))
         capacity = {"type": "dedicated", "name": cap_name.strip(), "flavor": flavor,
                     "min_nodes": int(min_nodes), "max_nodes": int(max_nodes)}
-    if storage_names:
-        home = st.selectbox("Engine home storage (logs, staging)", storage_names)
+    if homes:
+        home = st.selectbox("Engine home storage (logs, staging)", list(homes),
+                            format_func=lambda b: b if homes[b] in (None, b) else f"{homes[b]} (bucket {b})")
     else:
         home = st.text_input("Engine home storage (registered storage name)")
     st.caption("No catalogs are associated with the engine – jobs get catalog access through their Spark conf. "
@@ -880,7 +882,7 @@ def plan_capacity(eid: str, request: tuple[int, float], mode: str):
 def auto_engine_body() -> dict:
     """A new engine for Auto submit: Spark 3.5, the first registered storage as home, default on-demand capacity."""
     storage = cached("storage", client.list_storage, refresh=True)
-    home = next((wxd.storage_name(s) for s in storage if wxd.storage_name(s)
+    home = next((wxd.storage_bucket(s) for s in storage if wxd.storage_bucket(s)
                  and str(s.get("state") or s.get("status") or "active").lower() == "active"), None)
     if not home:
         raise WxdError("No registered storage to use as the new engine's home – create an engine with ➕ New engine")

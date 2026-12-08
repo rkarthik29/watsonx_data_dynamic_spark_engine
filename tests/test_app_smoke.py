@@ -702,8 +702,16 @@ def test_auto_submit_creates_engine_when_none():
             p.stop()
 
 
+def test_engine_home_is_the_bucket_not_the_display_name():
+    reg = {"display_name": "iceberg_demo_bucket", "id": "iceberg_demo_bucket", "state": "active",
+           "connection": {"name": "wx-data-bucket-qpgnqmn2m1eh1dc", "endpoint": "https://s3.eu-gb…"}}
+    assert wxd.storage_bucket(reg) == "wx-data-bucket-qpgnqmn2m1eh1dc"
+    assert wxd.storage_bucket({"display_name": "only-name"}) == "only-name"
+
+
 if __name__ == "__main__":
     test_conf_helpers()
+    test_engine_home_is_the_bucket_not_the_display_name()
     test_app_spark_tab_payload()
     test_applications_output_viewer()
     test_create_engine_dedicated_then_adds_capacity()

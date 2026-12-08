@@ -372,6 +372,13 @@ def storage_name(s: dict) -> str | None:
     return s.get("display_name") or s.get("bucket_display_name") or s.get("bucket_name") or s.get("name")
 
 
+def storage_bucket(s: dict) -> str | None:
+    """The bucket behind a storage registration. Engine creation wants this as engine_home.storage_name – not
+    the registration's display name, which can differ (e.g. "iceberg_demo_bucket" for bucket "wx-data-…")."""
+    return ((s.get("connection") or {}).get("name") or s.get("bucket_name") or s.get("name")
+            or storage_name(s))
+
+
 # ================================================== engine creation & capacity (shared by app and sidebar)
 # IBM Cloud VPC profiles: <family><gen>.<vCPU>x<GB RAM>. watsonx.data's flavours endpoint returns no
 # list, so these are offered as common choices (mx2.16x128 is the on-demand default seen on SaaS).
