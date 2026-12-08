@@ -340,7 +340,9 @@ def error_reason(body: Any) -> str:
     first = errs[0] if isinstance(errs, list) and errs and isinstance(errs[0], dict) else {}
     msg = first.get("message") or body.get("message") or body.get("error") or ""
     code = first.get("spark_error_code") or first.get("code") or ""
-    return f"{msg} [{code}]" if msg and code else str(msg or "")
+    trace = body.get("trace") or first.get("trace") or ""
+    out = f"{msg} [{code}]" if msg and code else str(msg or "")
+    return f"{out} (trace ID {trace})" if out and trace else out
 
 
 def _body(r: requests.Response) -> Any:
