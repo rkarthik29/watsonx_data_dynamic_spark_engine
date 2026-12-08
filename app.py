@@ -37,6 +37,7 @@ import wxd_sql
 import wxd_storage
 import spark_templates
 import capacity_plan
+import engine_auto
 from wxd_client import WxdClient, WxdError
 
 st.set_page_config(page_title="watsonx.data · Dynamic Spark", page_icon="⚡", layout="wide")
@@ -338,6 +339,7 @@ try:
 except Exception as e:  # noqa: BLE001
     show_error(e)
     st.stop()
+engine_auto.WATCHER.watch(client)  # pauses this connection's engines after WXD_IDLE_PAUSE_MINUTES idle
 email = client.identity().get("email")
 top_r.caption(f"Signed in as **{email or 'unknown'}**")
 user_slug = slug(email or "")
@@ -615,8 +617,14 @@ def engine_actions(eng: dict):
     a1.metric("Status", status)
     cap = (eng.get("configuration") or {}).get("default_capacity") or {}
     det = cap.get("ondemand_details") or cap.get("dedicated_details") or {}
+    idle_note = ""
+    if engine_auto.WATCHER.minutes > 0 and status in engine_auto.RUNNING:
+        since = engine_auto.WATCHER.idle_since(client, eid)
+        idle_note = (f"  \nIdle for {int((time.time() - since) // 60)} min – pauses automatically after "
+                     f"{engine_auto.WATCHER.minutes:g} idle minutes." if since else
+                     f"  \nPauses automatically after {engine_auto.WATCHER.minutes:g} minutes with no jobs.")
     a2.caption(f"Default capacity: **{cap.get('type', '?')}** · {det.get('flavor', '?')}  \n"
-               "Catalogs reach jobs through their Spark conf (no association).")
+               "Catalogs reach jobs through their Spark conf (no association)." + idle_note)
     if status == "paused":
         if a3.button("▶️ Resume"):
             try:
@@ -869,12 +877,37 @@ def plan_capacity(eid: str, request: tuple[int, float], mode: str):
     return capacity_plan.choose(caps, details, request, mode)
 
 
-def submit_job(eng: dict):
+def auto_engine_body() -> dict:
+    """A new engine for Auto submit: Spark 3.5, the first registered storage as home, default on-demand capacity."""
+    storage = cached("storage", client.list_storage)
+    home = next((n for n in (wxd.storage_name(s) for s in storage) if n), None)
+    if not home:
+        raise WxdError("No registered storage to use as the new engine's home – create an engine with ➕ New engine")
+    return wxd.engine_payload(f"{user_slug}-auto-{time.strftime('%m%d-%H%M')}", "3.5", home, owner=user_slug)
+
+
+def resolve_auto_engine() -> dict:
+    """Auto submit: a running engine at random, else resume a paused one, else create one; wait until running."""
+    with st.status("Finding an engine…", expanded=True) as box:
+        engines = [e for e in client.list_spark_engines() if wxd.engine_id(e) not in (ss.get("_deleted_engines") or set())]
+        eng, done = engine_auto.ensure_engine(client, engines, auto_engine_body,
+                                              report=lambda msg: box.write(f"{time.strftime('%H:%M:%S')} · {msg}"))
+        box.update(label=f"Engine {wxd.engine_name(eng)} is running ({done})", state="complete", expanded=False)
     eid = wxd.engine_id(eng)
+    engine_auto.WATCHER.touch(client, eid)
+    cache().pop("engines", None)
+    ss["_select_engine"] = eid
+    return eng
+
+
+def submit_job(eng: dict | None):
+    """eng None = Auto submit: the engine is chosen (or started) when the job is submitted."""
+    auto = eng is None
+    eid = None if auto else wxd.engine_id(eng)
     if not selected:
         st.info("Check at least one catalog on the left – it is passed to the job's Spark conf.")
         return
-    if wxd.engine_status(eng).lower() not in ("running", "active"):
+    if not auto and wxd.engine_status(eng).lower() not in ("running", "active"):
         st.warning(f"Engine is `{wxd.engine_status(eng)}` – submission will fail until it is running.")
     cat_objs = [c for c in catalogs if wxd.catalog_name(c) in selected]
 
@@ -1016,11 +1049,17 @@ def submit_job(eng: dict):
     payload = {"application_details": {"name": app_name, "application": application,
                                        "arguments": args, "conf": conf}}
     request = capacity_plan.job_request(conf)
-    try:
-        cap, why = plan_capacity(eid, request, cap_mode)
-    except Exception as e:  # noqa: BLE001
-        cap, why = None, f"could not read capacities: {e}"
-    (st.info if cap else st.warning)(f"**Capacity:** {why}")
+    if auto:
+        cap, why = None, ""
+        st.info("**Engine:** chosen when you submit – a running engine (at random if there are several), else a "
+                "paused one is resumed, else a new on-demand engine is created. Starting or resuming an engine "
+                "takes a few minutes; the job is submitted as soon as it is running. Capacity is then chosen on it.")
+    else:
+        try:
+            cap, why = plan_capacity(eid, request, cap_mode)
+        except Exception as e:  # noqa: BLE001
+            cap, why = None, f"could not read capacities: {e}"
+        (st.info if cap else st.warning)(f"**Capacity:** {why}")
     if cap and cap.get("type") == "dedicated" and cap_mode == "auto":
         st.caption("If watsonx.data can't start it on dedicated capacity (e.g. nodes not available in its wait "
                    "period, ~5 min), the app resubmits it on on-demand when you view **Applications**.")
@@ -1058,6 +1097,13 @@ def submit_job(eng: dict):
     if batch:
         label = f"🚀 Submit {len(picks)} job{'s' if len(picks) != 1 else ''}" if picks else "🚀 Submit jobs"
         if st.button(label, type="primary", disabled=not (can_submit and conf_ok)):
+            if auto:
+                try:
+                    eng = resolve_auto_engine()
+                except Exception as e:  # noqa: BLE001
+                    show_error(e)
+                    return
+                eid = wxd.engine_id(eng)
             submit_batch(eng, eid, payload, picks, args[1:], request, cap_mode)
         return
     if st.button("🚀 Submit application", type="primary", disabled=not (can_submit and conf_ok)):
@@ -1066,6 +1112,9 @@ def submit_job(eng: dict):
             # watsonx.data requires a unique application name per instance
             body["application_details"]["name"] = unique_app_name(app_name)
             body["application_details"]["conf"]["spark.app.name"] = body["application_details"]["name"]
+            if auto:
+                eng = resolve_auto_engine()
+                eid = wxd.engine_id(eng)
             cap, why = plan_capacity(eid, request, cap_mode)  # fresh: other jobs may have started
             if not cap:
                 raise WxdError(f"Not submitted – {why}")
@@ -1211,6 +1260,11 @@ def new_engine_dialog():
 def submit_dialog(eng: dict):
     st.caption(f"Engine: **{engine_label(eng)}**")
     submit_job(eng)
+
+
+@st.dialog("Auto submit a Spark job", width="large", on_dismiss=close_dialog)
+def auto_submit_dialog():
+    submit_job(None)
 
 
 @st.dialog("Engine capacity", width="large", on_dismiss=close_dialog)
@@ -1567,8 +1621,11 @@ with tab_spark:
     engines = [e for e in engines if wxd.engine_id(e) not in gone
                and wxd.engine_status(e).lower() not in ("deleting", "deleted")]
     if not engines:
-        st.info("No Spark engines yet.")
-        if st.button("➕ Create a Spark engine", type="primary"):
+        st.info("No Spark engines yet. **⚡ Auto submit** creates one for the job (it takes a few minutes to start).")
+        n1, n2, _ = st.columns([1.4, 1.6, 3])
+        if n1.button("⚡ Auto submit", type="primary", width="stretch"):
+            open_dialog("auto_submit")
+        if n2.button("➕ Create a Spark engine", width="stretch"):
             open_dialog("new_engine")
     else:
         ids = [wxd.engine_id(e) for e in engines]
@@ -1579,11 +1636,14 @@ with tab_spark:
             ss[eng_key] = pending
         if ss.get(eng_key) not in ids:
             ss[eng_key] = ids[0]
-        s1, s2, s3, s4, s5 = st.columns([4.2, 1.3, 1.3, 1.3, 0.6], vertical_alignment="bottom")
+        s1, s2, s6, s3, s4, s5 = st.columns([3.6, 1.3, 1.3, 1.3, 1.3, 0.6], vertical_alignment="bottom")
         chosen = s1.selectbox("Spark engine", ids, format_func=labels.get, key=eng_key)
         eng = next(e for e in engines if wxd.engine_id(e) == chosen)
         if s2.button("🚀 Submit job", type="primary", width="stretch"):
             open_dialog("submit", eid=chosen)
+        if s6.button("⚡ Auto submit", width="stretch",
+                     help="Submit to any running engine (picked at random), resuming or creating one if needed."):
+            open_dialog("auto_submit")
         if s3.button("⚙️ Capacity", width="stretch"):
             open_dialog("capacity", eid=chosen)
         if s4.button("➕ New engine", width="stretch"):
@@ -1591,6 +1651,11 @@ with tab_spark:
         if s5.button("🔄", key="ref_eng", help="Refresh engines", width="stretch"):
             ss["_refresh_engines"] = True
             st.rerun()
+        paused = [ev for ev in engine_auto.WATCHER.events if ev["crn"] == client.instance_crn
+                  and time.time() - ev["time"] < 3600]
+        for ev in paused:
+            st.caption(f"⏸ {time.strftime('%H:%M', time.localtime(ev['time']))} – paused **{ev['engine']}** "
+                       f"automatically after {ev['idle_minutes']} idle minutes.")
         engine_availability(chosen)
         engine_actions(eng)
         st.divider()
@@ -1603,6 +1668,8 @@ with tab_spark:
         dlg_eng = next((e for e in engines if wxd.engine_id(e) == dlg.get("eid")), None)
         if kind == "new_engine":
             new_engine_dialog()
+        elif kind == "auto_submit":
+            auto_submit_dialog()
         elif kind == "submit" and dlg_eng:
             submit_dialog(dlg_eng)
         elif kind == "capacity" and dlg_eng:

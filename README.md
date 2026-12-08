@@ -65,6 +65,7 @@ never in the repo or the image**: they come from environment variables that you 
 | `WXD_SHARED_NAME` | Its name in the connection list (default `shared demo`) |
 | `WXD_SHARED_BASE_URL` | Optional API URL override (normally worked out from the CRN's region) |
 | `WXD_SHARED_RUNNER_PATH` | Optional `s3a://…/runner.py` for the shared connection, so editor code runs without setup |
+| `WXD_IDLE_PAUSE_MINUTES` | Pause a Spark engine after this many minutes with no jobs (default `30`; `0` turns it off). See [Engines on demand](#engines-on-demand). |
 
 With the IBM Cloud CLI (`ibmcloud plugin install code-engine` once):
 
@@ -104,6 +105,35 @@ Notes:
 - Everyone using the shared connection **acts as the key's owner**, with that identity's full rights, including
   creating or deleting engines and capacity (which costs money). For a public session, use a **service ID**
   API key that has only the access visitors need, rather than a personal key, and delete the key afterwards.
+
+## Engines on demand
+
+**⚡ Auto submit** (Spark tab, next to 🚀 Submit job) opens the same job form without choosing an engine.
+When you submit, the app picks one:
+
+1. a **running** engine – chosen at random if there are several;
+2. otherwise an engine that is already **starting or resuming**, which it waits for;
+3. otherwise a **paused** engine, chosen at random, which it **resumes**;
+4. otherwise it **creates** a new engine (Spark 3.5, on-demand capacity, the first registered storage as
+   its home).
+
+It then waits until the engine is running (a few minutes when one has to start) and submits the job.
+
+**Idle engines are paused.** A background thread in the app's server checks every minute. A running engine
+with no active application and no running Spark lab for **30 minutes** (`WXD_IDLE_PAUSE_MINUTES`) is
+paused – not deleted – so the next Auto submit resumes it. The engine's status line shows how long it has
+been idle, and automatic pauses are listed above it for an hour.
+
+Limits to know:
+
+- It only works while the app's server is running. If the app is stopped (or scaled to zero on Code Engine),
+  nothing gets paused.
+- After the app restarts, an engine's idle time is counted from when the app first sees it idle, so it can take
+  up to 30 more minutes to be paused.
+- It applies to **every** running Spark engine the connection can see, including engines created outside the
+  app. Set `WXD_IDLE_PAUSE_MINUTES=0` if other people use engines in the same instance.
+- To do this, the server keeps the API key of each connection that used the app **in memory** (never on disk)
+  until that connection has no running engine left.
 
 ## Layout
 
@@ -246,7 +276,8 @@ Under **Catalog / metastore settings** you can:
 ## Security notes
 
 - Connections (including API keys) are saved in each user's own browser `localStorage`, never on the
-  server. The one exception is the optional shared connection (`WXD_SHARED_*`), which stays on the server. Anyone with access to that browser profile can read them; remove a connection via ⚙️.
+  server. Two exceptions: the optional shared connection (`WXD_SHARED_*`) stays on the server, and the
+  idle-pause watcher keeps a connection's key in server memory while that connection has running engines. Anyone with access to that browser profile can read them; remove a connection via ⚙️.
 - The app deliberately uses no `st.cache_*`, because those caches are shared across all users of a server.
 - The UI masks secrets, but when **Pass metastore credentials** is on, the key is sent in the application
   conf and stored with the application in watsonx.data. For production, use engine catalog association
@@ -258,6 +289,7 @@ Under **Catalog / metastore settings** you can:
 - `dynamic_spark.md` — customer-facing walkthrough of every API call, the job conf and `runner.py`, with diagrams
 - `app.py` — Streamlit UI
 - `wxd_client.py` — small watsonx.data REST client plus a Spark conf builder for catalogs
+- `engine_auto.py` — Auto submit engine choice (use / resume / create) and the idle-pause watcher
 - `wxd_sql.py` — SQL execution via Presto or a Spark query server
 - `wxd_storage.py` — inline code encoding, plus uploads to the code bucket (HMAC or IAM)
 - `wxd_lab.py` — Spark lab gateway (WebSocket⇄SSH), JupyterLab launch, kernel install, port forward

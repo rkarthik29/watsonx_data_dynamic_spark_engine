@@ -14,6 +14,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 import wxd_client as wxd  # noqa: E402
+import engine_auto  # noqa: E402
+
+engine_auto.WATCHER.minutes = 0  # no background idle checks against the mocks
 
 CRN = "crn:v1:bluemix:public:lakehouse:eu-gb:a/acct:inst-guid::"
 BUCKET = "wxd-bucket"
@@ -627,6 +630,78 @@ def test_password_gate_and_shared_connection():
             p.stop()
 
 
+def test_auto_submit_creates_engine_when_none():
+    """No engines: ⚡ Auto submit creates one (home = first registered storage), waits for it to run, submits."""
+    from streamlit.testing.v1 import AppTest
+
+    def js_eval(js_expressions="", key=None, **_):
+        if key == "ls_load":
+            return json.dumps({"list": json.dumps([CONN]), "old": None})
+        return None
+
+    engines, created, submitted, polls = [], [], {}, []
+
+    def create(body):
+        created.append(body)
+        engines.append({"id": "auto1", "display_name": body["display_name"], "status": "provisioning"})
+        return {"id": "auto1", "status": "provisioning"}
+
+    def get(eid):
+        polls.append(eid)
+        engines[0]["status"] = "running" if len(polls) > 1 else "starting"
+        return dict(engines[0])
+
+    patches = [
+        mock.patch("streamlit_js_eval.streamlit_js_eval", side_effect=js_eval),
+        mock.patch("time.sleep"),
+        mock.patch.object(wxd.WxdClient, "token", return_value="tok"),
+        mock.patch.object(wxd.WxdClient, "identity", return_value={"email": "a@b.c"}),
+        mock.patch.object(wxd.WxdClient, "list_catalogs", return_value=[CATALOG]),
+        mock.patch.object(wxd.WxdClient, "list_storage", return_value=STORAGE),
+        mock.patch.object(wxd.WxdClient, "list_spark_engines", side_effect=lambda: [dict(e) for e in engines]),
+        mock.patch.object(wxd.WxdClient, "create_spark_engine", side_effect=create),
+        mock.patch.object(wxd.WxdClient, "get_spark_engine", side_effect=get),
+        mock.patch.object(wxd.WxdClient, "resume_spark_engine", side_effect=AssertionError("nothing to resume")),
+        mock.patch.object(wxd.WxdClient, "list_presto_engines", return_value=[]),
+        mock.patch.object(wxd.WxdClient, "list_tshirt_sizes", return_value=[{"label": "b-2-4", "core": 1, "memory": 4, "type": "balanced"}]),
+        mock.patch.object(wxd.WxdClient, "list_query_servers", return_value=[]),
+        mock.patch.object(wxd.WxdClient, "list_labs", return_value=[]),
+        mock.patch.object(wxd.WxdClient, "list_applications", return_value=[]),
+        mock.patch.object(wxd.WxdClient, "list_capacities", return_value=DEFAULT_OD),
+        mock.patch.object(wxd.WxdClient, "engine_metrics", return_value={}),
+        mock.patch.object(wxd.WxdClient, "list_flavors", return_value=[]),
+        mock.patch.object(wxd.WxdClient, "submit_application",
+                          side_effect=lambda eid, body: submitted.update(eid=eid, body=body) or {"id": "app-1"}),
+    ]
+    for p in patches:
+        p.start()
+    try:
+        at = AppTest.from_file(os.path.join(ROOT, "app.py"), default_timeout=60)
+        at.run()
+        assert not at.exception, at.exception
+        for cb in at.checkbox:
+            if "iceberg_demo" in (cb.key or ""):
+                cb.check()
+        at.run()
+        next(b for b in at.button if b.label == "⚡ Auto submit").click()
+        at.run()
+        assert not at.exception, at.exception
+        assert any("chosen when you submit" in i.value for i in at.info)
+        tpl = next(sb for sb in at.selectbox if sb.key == "spark_template")
+        tpl.select(next(o for o in tpl.options if o.startswith("TPC-DS Q3")))
+        at.run()
+        next(b for b in at.button if "Submit application" in b.label).click()
+        at.run()
+        assert not at.exception, at.exception
+        assert len(created) == 1 and created[0]["configuration"]["engine_home"]["storage_name"] == BUCKET
+        assert created[0]["display_name"].startswith("a-auto-"), created[0]["display_name"]
+        assert submitted.get("eid") == "auto1", submitted
+        assert submitted["body"]["capacity"]["id"]
+    finally:
+        for p in patches:
+            p.stop()
+
+
 if __name__ == "__main__":
     test_conf_helpers()
     test_app_spark_tab_payload()
@@ -644,4 +719,5 @@ if __name__ == "__main__":
     test_query_timings_chart()
     test_clicking_application_row_opens_details()
     test_password_gate_and_shared_connection()
+    test_auto_submit_creates_engine_when_none()
     print("all passed")
