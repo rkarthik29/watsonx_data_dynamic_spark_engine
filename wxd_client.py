@@ -119,7 +119,10 @@ class WxdClient:
             method, f"{self.base_url}{path}", headers=headers, timeout=self.timeout, **kw
         )
         if r.status_code >= 400:
-            raise WxdError(f"{method} {path} failed ({r.status_code})", r.status_code, _body(r))
+            body = _body(r)
+            reason = error_reason(body)
+            raise WxdError(f"{method} {path} failed ({r.status_code})" + (f": {reason}" if reason else ""),
+                           r.status_code, body)
         if not r.content:
             return {}
         try:
@@ -327,6 +330,17 @@ class WxdClient:
 
     def stop_application(self, engine_id: str, app_id: str) -> dict:
         return self._request("DELETE", f"/v3/spark_engines/{engine_id}/applications/{app_id}")
+
+
+def error_reason(body: Any) -> str:
+    """watsonx.data's own explanation from an error body: "<message> [SPARK1314]", or ""."""
+    if not isinstance(body, dict):
+        return ""
+    errs = body.get("errors")
+    first = errs[0] if isinstance(errs, list) and errs and isinstance(errs[0], dict) else {}
+    msg = first.get("message") or body.get("message") or body.get("error") or ""
+    code = first.get("spark_error_code") or first.get("code") or ""
+    return f"{msg} [{code}]" if msg and code else str(msg or "")
 
 
 def _body(r: requests.Response) -> Any:
