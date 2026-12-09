@@ -17,6 +17,8 @@ import wxd_client as wxd  # noqa: E402
 import engine_auto  # noqa: E402
 
 engine_auto.WATCHER.minutes = 0  # no background idle checks against the mocks
+# submit checks the engine's current state; by default it is whatever the (patched) engine list says
+wxd.WxdClient.get_spark_engine = lambda self, eid: next(e for e in self.list_spark_engines() if wxd.engine_id(e) == eid)
 
 CRN = "crn:v1:bluemix:public:lakehouse:eu-gb:a/acct:inst-guid::"
 BUCKET = "wxd-bucket"
@@ -46,8 +48,9 @@ def test_conf_helpers():
     assert wxd.metastore_http_conf("x", "thrift://host:9083") == {}
 
 
-def test_app_spark_tab_payload():
+def test_app_spark_tab_payload(engine=None, extra=()):
     from streamlit.testing.v1 import AppTest
+    engine = engine or ENGINE
 
     def js_eval(js_expressions="", key=None, **_):
         if key == "ls_load":
@@ -61,8 +64,9 @@ def test_app_spark_tab_payload():
         mock.patch.object(wxd.WxdClient, "identity", return_value={"email": "a@b.c"}),
         mock.patch.object(wxd.WxdClient, "list_catalogs", return_value=[CATALOG]),
         mock.patch.object(wxd.WxdClient, "list_storage", return_value=STORAGE),
-        mock.patch.object(wxd.WxdClient, "list_spark_engines", return_value=[ENGINE]),
+        mock.patch.object(wxd.WxdClient, "list_spark_engines", return_value=[engine]),
         mock.patch.object(wxd.WxdClient, "list_presto_engines", return_value=[]),
+        *extra,
         mock.patch.object(wxd.WxdClient, "list_tshirt_sizes", return_value=[{"label": "b-2-4", "core": 1, "memory": 4, "type": "balanced"}, {"label": "b-2-8", "core": 2, "memory": 8, "type": "balanced"}, {"label": "c-5-10", "core": 5, "memory": 10, "type": "cpu_optimized"}]),
         mock.patch.object(wxd.WxdClient, "list_query_servers", return_value=[]),
         mock.patch.object(wxd.WxdClient, "list_labs", return_value=[]),
@@ -134,6 +138,20 @@ SLF4J: Defaulting to no-operation (NOP) logger implementation
 \tat org.example.Foo.bar(Foo.java:1)
 E2E_OK
 """
+
+
+def test_submit_resumes_a_paused_engine_first():
+    """A paused engine answers a submission with a bare 409 Conflict: Submit resumes it first."""
+    paused = {**ENGINE, "status": "paused"}
+    states, calls = ["paused", "running"], []
+
+    def get(self, eid):
+        return {**ENGINE, "status": states.pop(0) if len(states) > 1 else states[0]}
+    test_app_spark_tab_payload(paused, (
+        mock.patch.object(wxd.WxdClient, "get_spark_engine", get),
+        mock.patch.object(wxd.WxdClient, "resume_spark_engine", side_effect=lambda eid: calls.append(eid) or {}),
+    ))
+    assert calls == ["spark1"], calls
 
 
 def test_applications_output_viewer():
@@ -713,6 +731,7 @@ if __name__ == "__main__":
     test_conf_helpers()
     test_engine_home_is_the_bucket_not_the_display_name()
     test_app_spark_tab_payload()
+    test_submit_resumes_a_paused_engine_first()
     test_applications_output_viewer()
     test_create_engine_dedicated_then_adds_capacity()
     test_create_engine_ondemand_updates_limit()

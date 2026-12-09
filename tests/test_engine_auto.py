@@ -98,6 +98,20 @@ def test_ensure_engine_paths():
         assert "still starting" in str(err)
 
 
+def test_make_ready_resumes_a_paused_engine():
+    c = FakeClient([eng("p", "paused")], states={"p": ["resuming", "running"]})
+    e, done = ea.make_ready(c, c.engines["p"], sleep=lambda s: None)
+    assert (e["id"], done, c.calls) == ("p", "resumed", [("resume", "p")])
+    c = FakeClient([eng("r", "running")])
+    assert ea.make_ready(c, c.engines["r"])[1] == "used" and c.calls == []
+    c = FakeClient([eng("x", "failed")])
+    try:
+        ea.make_ready(c, c.engines["x"])
+        raise AssertionError("expected failure")
+    except wxd.WxdError as err:
+        assert "failed" in str(err) and c.calls == []
+
+
 def test_idle_watcher_pauses_after_limit():
     clock = [1_800_000_000.0]
     w = ea.IdleWatcher(30, now=lambda: clock[0])
@@ -173,6 +187,7 @@ def test_disabled_watcher_does_nothing():
 if __name__ == "__main__":
     test_pick_prefers_running_then_starting_then_paused()
     test_ensure_engine_paths()
+    test_make_ready_resumes_a_paused_engine()
     test_idle_watcher_pauses_after_limit()
     test_idle_clock_restarts_when_engine_gets_work()
     test_touch_and_forget()

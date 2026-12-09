@@ -121,6 +121,8 @@ class WxdClient:
         if r.status_code >= 400:
             body = _body(r)
             reason = error_reason(body)
+            if r.status_code == 409 and "/spark_engines/" in path and reason.strip().lower() in ("", "conflict"):
+                reason = "Conflict – the engine is probably paused or not running yet; resume it and retry"
             raise WxdError(f"{method} {path} failed ({r.status_code})" + (f": {reason}" if reason else ""),
                            r.status_code, body)
         if not r.content:

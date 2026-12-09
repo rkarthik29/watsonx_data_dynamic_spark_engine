@@ -889,16 +889,24 @@ def auto_engine_body() -> dict:
     return wxd.engine_payload(f"{user_slug}-auto-{time.strftime('%m%d-%H%M')}", "3.5", home, owner=user_slug)
 
 
-def resolve_auto_engine() -> dict:
-    """Auto submit: a running engine at random, else resume a paused one, else create one; wait until running."""
-    with st.status("Finding an engine…", expanded=True) as box:
-        engines = [e for e in client.list_spark_engines() if wxd.engine_id(e) not in (ss.get("_deleted_engines") or set())]
-        eng, done = engine_auto.ensure_engine(client, engines, auto_engine_body,
-                                              report=lambda msg: box.write(f"{time.strftime('%H:%M:%S')} · {msg}"))
-        box.update(label=f"Engine {wxd.engine_name(eng)} is running ({done})", state="complete", expanded=False)
+def resolve_auto_engine(eng: dict | None = None) -> dict:
+    """A running engine for the job. eng None (Auto submit): a running engine at random, else resume a paused one,
+    else create one. eng given: that engine, resumed if paused (a paused engine rejects jobs with 409 Conflict).
+    Waits until it is running."""
+    with st.status("Finding an engine…" if eng is None else "Checking the engine…", expanded=True) as box:
+        report = lambda msg: box.write(f"{time.strftime('%H:%M:%S')} · {msg}")  # noqa: E731
+        if eng is None:
+            engines = [e for e in client.list_spark_engines()
+                       if wxd.engine_id(e) not in (ss.get("_deleted_engines") or set())]
+            eng, done = engine_auto.ensure_engine(client, engines, auto_engine_body, report=report)
+        else:  # its current state: the cached one may be stale (e.g. paused by the idle watcher since)
+            eng, done = engine_auto.make_ready(client, client.get_spark_engine(wxd.engine_id(eng)), report=report)
+        box.update(label=f"Engine {wxd.engine_name(eng)} is running ({done})", state="complete",
+                   expanded=done != "used")
     eid = wxd.engine_id(eng)
     engine_auto.WATCHER.touch(client, eid)
-    cache().pop("engines", None)
+    if done != "used":
+        cache().pop("engines", None)
     ss["_select_engine"] = eid
     return eng
 
@@ -911,7 +919,8 @@ def submit_job(eng: dict | None):
         st.info("Check at least one catalog on the left – it is passed to the job's Spark conf.")
         return
     if not auto and wxd.engine_status(eng).lower() not in ("running", "active"):
-        st.warning(f"Engine is `{wxd.engine_status(eng)}` – submission will fail until it is running.")
+        st.info(f"Engine is `{wxd.engine_status(eng)}` – it is resumed (or waited for) when you submit; "
+                "that can take a few minutes.")
     cat_objs = [c for c in catalogs if wxd.catalog_name(c) in selected]
 
     j1, j2 = st.columns(2)
@@ -1100,13 +1109,12 @@ def submit_job(eng: dict | None):
     if batch:
         label = f"🚀 Submit {len(picks)} job{'s' if len(picks) != 1 else ''}" if picks else "🚀 Submit jobs"
         if st.button(label, type="primary", disabled=not (can_submit and conf_ok)):
-            if auto:
-                try:
-                    eng = resolve_auto_engine()
-                except Exception as e:  # noqa: BLE001
-                    show_error(e)
-                    return
-                eid = wxd.engine_id(eng)
+            try:
+                eng = resolve_auto_engine(eng)
+            except Exception as e:  # noqa: BLE001
+                show_error(e)
+                return
+            eid = wxd.engine_id(eng)
             submit_batch(eng, eid, payload, picks, args[1:], request, cap_mode)
         return
     if st.button("🚀 Submit application", type="primary", disabled=not (can_submit and conf_ok)):
@@ -1115,9 +1123,8 @@ def submit_job(eng: dict | None):
             # watsonx.data requires a unique application name per instance
             body["application_details"]["name"] = unique_app_name(app_name)
             body["application_details"]["conf"]["spark.app.name"] = body["application_details"]["name"]
-            if auto:
-                eng = resolve_auto_engine()
-                eid = wxd.engine_id(eng)
+            eng = resolve_auto_engine(eng)  # Auto submit: pick/start one; else resume this one if paused
+            eid = wxd.engine_id(eng)
             cap, why = plan_capacity(eid, request, cap_mode)  # fresh: other jobs may have started
             if not cap:
                 raise WxdError(f"Not submitted – {why}")

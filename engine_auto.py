@@ -78,25 +78,37 @@ def ensure_engine(client, engines: list[dict], new_engine_body: Callable[[], dic
                   **wait_kw) -> tuple[dict, str]:
     """A running engine for the next job: (engine, what was done – "used" | "waited" | "resumed" | "created")."""
     eng, action = pick_engine(engines, rng)
-    if action == "use":
+    if action != "create":
+        return make_ready(client, eng, report, **wait_kw)
+    body = new_engine_body()
+    report(f"No engine – creating {body.get('display_name')}")
+    res = client.create_spark_engine(body)
+    eid = wxd.engine_id(res) if isinstance(res, dict) else "?"
+    if eid == "?":
+        raise wxd.WxdError("Engine creation returned no id – not submitted", body=res)
+    eng = {**res, "id": eid}
+    return wait_until_running(client, eid, lambda s: report(f"Engine {wxd.engine_name(eng)}: {s}"), **wait_kw), "created"
+
+
+def make_ready(client, eng: dict, report: Callable[[str], None] = lambda s: None,
+               **wait_kw) -> tuple[dict, str]:
+    """This engine, running: resumed if paused, waited for if starting. (engine, "used" | "waited" | "resumed").
+    A paused engine rejects submissions with a bare 409 Conflict, so submit paths call this first."""
+    eid = wxd.engine_id(eng)
+    s = status(eng)
+    if s in RUNNING:
         report(f"Using running engine {wxd.engine_name(eng)}")
         return eng, "used"
-    if action == "resume":
+    if s in FAILED | GONE:
+        raise wxd.WxdError(f"Engine {wxd.engine_name(eng)} is {s} – not submitted")
+    if s in PAUSED:
         report(f"Resuming paused engine {wxd.engine_name(eng)}")
-        client.resume_spark_engine(wxd.engine_id(eng))
-    elif action == "wait":
-        report(f"Engine {wxd.engine_name(eng)} is {status(eng)} – waiting for it")
+        client.resume_spark_engine(eid)
+        done = "resumed"
     else:
-        body = new_engine_body()
-        report(f"No engine – creating {body.get('display_name')}")
-        res = client.create_spark_engine(body)
-        eid = wxd.engine_id(res) if isinstance(res, dict) else "?"
-        if eid == "?":
-            raise wxd.WxdError("Engine creation returned no id – not submitted", body=res)
-        eng = {**res, "id": eid}
-    eid = wxd.engine_id(eng)
-    ready = wait_until_running(client, eid, lambda s: report(f"Engine {wxd.engine_name(eng)}: {s}"), **wait_kw)
-    return ready, {"resume": "resumed", "wait": "waited", "create": "created"}[action]
+        report(f"Engine {wxd.engine_name(eng)} is {s} – waiting for it")
+        done = "waited"
+    return wait_until_running(client, eid, lambda st: report(f"Engine {wxd.engine_name(eng)}: {st}"), **wait_kw), done
 
 
 # ---------------------------------------------------------------- idle pause
