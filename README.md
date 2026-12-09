@@ -108,6 +108,8 @@ Notes:
 
 ## Engines on demand
 
+> **For implementers:** [Spark submit wrapper flow](https://rkarthik29.github.io/watsonx_data_dynamic_spark_engine/spark-submit-flow.html) is a clickable flowchart of this logic. Each step shows its API call, an example request and response, and known pitfalls. Source: [docs/spark-submit-flow.html](docs/spark-submit-flow.html).
+
 **⚡ Auto submit** (Spark tab, next to 🚀 Submit job) opens the same job form without choosing an engine.
 When you submit, the app picks one:
 

@@ -1,0 +1,698 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<style>:root{color-scheme:light dark}body{margin:0}img{max-width:100%}[hidden]{display:none!important}</style>
+<title>Spark Submit Wrapper Flow</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@500;600&display=swap">
+<style>
+/* Layout: a single centred column – intro, the flowchart as the main object, a headers strip; every step opens a detail dialog. */
+:root {
+  --bg: #f5f7fa;
+  --surface: #ffffff;
+  --ink: #18202b;
+  --muted: #566273;
+  --line: #9aa6b5;
+  --rule: #dbe1e8;
+  --api: #1f5fd1;          /* API call nodes */
+  --api-soft: #e8f0fd;
+  --decide: #a35c00;       /* decisions */
+  --decide-soft: #fdf1df;
+  --logic: #3d4b5c;        /* in-wrapper logic, no API */
+  --logic-soft: #edf0f4;
+  --yes: #1d7a46;
+  --no: #b3261e;
+  --code-bg: #f0f3f7;
+  --font-display: "IBM Plex Sans Condensed", "IBM Plex Sans", system-ui, sans-serif;
+  --font-body: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg: #11161d; --surface: #19202a; --ink: #e6ebf1; --muted: #9aa7b6; --line: #5d6b7c; --rule: #2a3441;
+    --api: #79a8ff; --api-soft: #1a2a45; --decide: #f0b25a; --decide-soft: #3a2a12;
+    --logic: #b8c3d0; --logic-soft: #232c38; --yes: #5fcf8e; --no: #ff8a80; --code-bg: #0d1218;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #11161d; --surface: #19202a; --ink: #e6ebf1; --muted: #9aa7b6; --line: #5d6b7c; --rule: #2a3441;
+  --api: #79a8ff; --api-soft: #1a2a45; --decide: #f0b25a; --decide-soft: #3a2a12;
+  --logic: #b8c3d0; --logic-soft: #232c38; --yes: #5fcf8e; --no: #ff8a80; --code-bg: #0d1218;
+}
+
+* { box-sizing: border-box; }
+body {
+  background: var(--bg); color: var(--ink); font: 15px/1.55 var(--font-body);
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+  padding-block: 32px 56px;
+}
+main { max-width: 980px; margin: 0 auto; display: grid; gap: 28px; }
+header { display: grid; gap: 10px; max-width: 68ch; }
+.eyebrow { font: 500 12px/1 var(--font-mono); letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+h1 { font: 600 clamp(28px, 4vw, 38px)/1.1 var(--font-display); margin: 0; text-wrap: balance; }
+header p { margin: 0; color: var(--muted); }
+
+.legend { display: flex; flex-wrap: wrap; gap: 8px 18px; font-size: 13px; color: var(--muted); align-items: center; }
+.legend span { display: inline-flex; align-items: center; gap: 7px; }
+.sw { width: 18px; height: 12px; border-radius: 3px; border: 1.5px solid; }
+.sw.api { background: var(--api-soft); border-color: var(--api); }
+.sw.logic { background: var(--logic-soft); border-color: var(--logic); }
+.sw.decide { background: var(--decide-soft); border-color: var(--decide); transform: rotate(45deg) scale(.75); width: 14px; height: 14px; }
+
+.chart { background: var(--surface); border: 1px solid var(--rule); border-radius: 10px; overflow-x: auto; padding: 12px 8px; }
+.chart svg { display: block; width: 100%; min-width: 720px; max-width: 860px; margin: 0 auto; height: auto; }
+
+svg text { font-family: var(--font-body); fill: var(--ink); }
+.edge { stroke: var(--line); stroke-width: 1.6; fill: none; }
+.edge.bg { stroke-dasharray: 5 4; }
+.elabel { font: 500 12px var(--font-mono); fill: var(--muted); }
+.elabel.yes { fill: var(--yes); font-weight: 600; }
+.elabel.no { fill: var(--no); font-weight: 600; }
+#arrow path { fill: var(--line); }
+
+.node { cursor: pointer; outline: none; }
+.node .shape { stroke-width: 1.6; transition: stroke-width .12s, filter .12s; }
+.node.api .shape { fill: var(--api-soft); stroke: var(--api); }
+.node.logic .shape { fill: var(--logic-soft); stroke: var(--logic); }
+.node.decide .shape { fill: var(--decide-soft); stroke: var(--decide); }
+.node .t { font: 600 14.5px var(--font-body); }
+.node .s { font: 400 11px var(--font-mono); fill: var(--muted); }
+.node:hover .shape, .node:focus-visible .shape { stroke-width: 3; }
+.node:focus-visible .shape { stroke-dasharray: 4 3; }
+.conn circle { fill: var(--surface); stroke: var(--ink); stroke-width: 1.6; }
+.conn text { font: 600 13px var(--font-mono); }
+
+.headers { display: grid; gap: 10px; background: var(--surface); border: 1px solid var(--rule); border-radius: 10px; padding: 18px 20px; }
+.headers h2 { font: 600 17px var(--font-display); margin: 0; }
+.headers p { margin: 0; color: var(--muted); max-width: 72ch; }
+
+pre { margin: 0; background: var(--code-bg); border: 1px solid var(--rule); border-radius: 8px; padding: 12px 14px; overflow-x: auto;
+      font: 12.5px/1.55 var(--font-mono); color: var(--ink); tab-size: 2; }
+code { font-family: var(--font-mono); font-size: .92em; }
+:not(pre) > code { background: var(--code-bg); padding: 1px 5px; border-radius: 4px; }
+
+/* detail dialog */
+dialog {
+  width: min(760px, calc(100vw - 24px)); max-height: calc(100vh - 32px); padding: 0; border: 1px solid var(--rule);
+  border-radius: 12px; background: var(--surface); color: var(--ink); box-shadow: 0 24px 60px rgb(0 0 0 / .28);
+}
+dialog::backdrop { background: rgb(10 15 22 / .45); }
+.dlg { display: grid; gap: 18px; padding: 22px 24px 26px; }
+.dlg-head { display: flex; gap: 12px; align-items: flex-start; justify-content: space-between; }
+.dlg-head h2 { font: 600 23px/1.2 var(--font-display); margin: 4px 0 0; text-wrap: balance; }
+.kind { display: inline-block; font: 500 11px/1 var(--font-mono); letter-spacing: .06em; text-transform: uppercase;
+        padding: 5px 8px; border-radius: 99px; border: 1px solid; }
+.kind.api { color: var(--api); border-color: var(--api); background: var(--api-soft); }
+.kind.logic { color: var(--logic); border-color: var(--logic); background: var(--logic-soft); }
+.kind.decide { color: var(--decide); border-color: var(--decide); background: var(--decide-soft); }
+.x { flex: none; border: 1px solid var(--rule); background: transparent; color: var(--ink); border-radius: 8px; width: 34px; height: 34px;
+     font-size: 18px; cursor: pointer; }
+.x:focus-visible, .copy:focus-visible, .step-nav button:focus-visible { outline: 2px solid var(--api); outline-offset: 2px; }
+.dlg p { margin: 0; max-width: 70ch; }
+.sec { display: grid; gap: 8px; }
+.sec h3 { font: 600 12px/1 var(--font-mono); letter-spacing: .07em; text-transform: uppercase; color: var(--muted); margin: 0;
+          display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.endpoint { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: baseline; font-family: var(--font-mono); font-size: 13.5px; }
+.method { font-weight: 600; font-size: 12px; padding: 3px 7px; border-radius: 5px; color: var(--surface); background: var(--api); }
+.copy { font: 500 11px var(--font-mono); text-transform: none; letter-spacing: 0; color: var(--api); background: transparent;
+        border: 1px solid var(--rule); border-radius: 6px; padding: 4px 8px; cursor: pointer; }
+ul.notes { margin: 0; padding-left: 20px; display: grid; gap: 6px; }
+ul.notes li { max-width: 70ch; }
+.warn { border-left: 3px solid var(--decide); background: var(--decide-soft); padding: 10px 14px; border-radius: 0 8px 8px 0; }
+.step-nav { display: flex; justify-content: space-between; gap: 10px; border-top: 1px solid var(--rule); padding-top: 14px; }
+.step-nav button { font: 500 13px var(--font-body); color: var(--ink); background: transparent; border: 1px solid var(--rule);
+                   border-radius: 8px; padding: 7px 12px; cursor: pointer; }
+.step-nav button:disabled { opacity: .4; cursor: default; }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+</head>
+<body>
+
+<main>
+  <header>
+    <div class="eyebrow">watsonx.data · Spark · v3 REST API</div>
+    <h1>Spark Submit Wrapper Flow</h1>
+    <p>How a wrapper around job submission finds or starts an engine, makes room on its capacity, submits, and later pauses the engine when it sits idle. Click any step to see the API call, an example request and response, and the pitfalls we hit on a live instance.</p>
+    <div class="legend" aria-label="Legend">
+      <span><i class="sw api"></i>API call</span>
+      <span><i class="sw logic"></i>Wrapper logic</span>
+      <span><i class="sw decide"></i>Decision</span>
+      <span><svg width="34" height="10" aria-hidden="true"><line x1="0" y1="5" x2="34" y2="5" stroke="var(--line)" stroke-width="1.6" stroke-dasharray="5 4"/></svg>Background check</span>
+    </div>
+  </header>
+
+  <div class="chart">
+    <svg viewBox="0 0 840 1210" role="group" aria-label="Flowchart of the Spark submit wrapper">
+      <defs>
+        <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M0 0 L10 5 L0 10 z"/>
+        </marker>
+      </defs>
+
+      <!-- edges -->
+      <g marker-end="url(#arrow)">
+        <path class="edge" d="M340 66 V104"/>
+        <path class="edge" d="M340 156 V194"/>
+        <path class="edge" d="M340 246 V285"/>
+        <path class="edge" d="M450 335 H590"/>
+        <path class="edge" d="M340 385 V429"/>
+        <path class="edge" d="M340 481 V520"/>
+        <path class="edge" d="M450 570 H590"/>
+        <path class="edge" d="M700 361 V544"/>
+        <path class="edge" d="M340 620 V674"/>
+        <path class="edge" d="M700 596 V700 H460"/>
+        <path class="edge" d="M340 726 V770"/>
+        <path class="edge" d="M230 820 H195"/>
+        <path class="edge" d="M110 794 V700 H220"/>
+        <path class="edge" d="M110 846 V900"/>
+        <path class="edge" d="M700 248 V309"/>
+        <path class="edge" d="M340 870 V934"/>
+        <path class="edge" d="M340 986 V1034"/>
+        <path class="edge bg" d="M340 1086 V1134"/>
+      </g>
+
+      <!-- edge labels -->
+      <text class="elabel no" x="466" y="326">No</text>
+      <text class="elabel" x="466" y="352">none usable</text>
+      <text class="elabel yes" x="350" y="410">Yes</text>
+      <text class="elabel no" x="466" y="561">No</text>
+      <text class="elabel" x="466" y="587">paused / starting</text>
+      <text class="elabel yes" x="350" y="652">Yes</text>
+      <text class="elabel" x="560" y="692">running</text>
+      <text class="elabel" x="708" y="460">new engine</text>
+      <text class="elabel no" x="199" y="811">No</text>
+      <text class="elabel" x="118" y="752">re-check</text>
+      <text class="elabel yes" x="350" y="908">Yes</text>
+      <text class="elabel" x="350" y="1116">no jobs for 30 min</text>
+
+      <!-- connectors A -->
+      <g class="conn"><circle cx="700" cy="234" r="14"/><text x="700" y="239" text-anchor="middle">A</text></g>
+      <text class="elabel" x="678" y="230" text-anchor="end">from</text>
+      <text class="elabel" x="678" y="245" text-anchor="end">Increase capacity</text>
+      <g class="conn"><circle cx="110" cy="914" r="14"/><text x="110" y="919" text-anchor="middle">A</text></g>
+      <text class="elabel" x="132" y="910">limit can't grow:</text>
+      <text class="elabel" x="132" y="925">add an engine</text>
+
+      <!-- nodes -->
+      <g class="node logic" data-id="request" tabindex="0" role="button" aria-label="Job request: work out cores and memory">
+        <rect class="shape" x="220" y="14" width="240" height="52" rx="26"/>
+        <text class="t" x="340" y="37" text-anchor="middle">Job request</text>
+        <text class="s" x="340" y="55" text-anchor="middle">conf → cores, GB needed</text>
+      </g>
+      <g class="node api" data-id="token" tabindex="0" role="button" aria-label="Get IAM token">
+        <rect class="shape" x="220" y="104" width="240" height="52" rx="8"/>
+        <text class="t" x="340" y="127" text-anchor="middle">Get IAM token</text>
+        <text class="s" x="340" y="145" text-anchor="middle">POST iam…/identity/token</text>
+      </g>
+      <g class="node api" data-id="list" tabindex="0" role="button" aria-label="Check engines: list engines">
+        <rect class="shape" x="220" y="194" width="240" height="52" rx="8"/>
+        <text class="t" x="340" y="217" text-anchor="middle">Check engines</text>
+        <text class="s" x="340" y="235" text-anchor="middle">GET /v3/spark_engines</text>
+      </g>
+      <g class="node decide" data-id="available" tabindex="0" role="button" aria-label="Decision: engine available?">
+        <polygon class="shape" points="340,285 450,335 340,385 230,335"/>
+        <text class="t" x="340" y="340" text-anchor="middle">Engine available?</text>
+      </g>
+      <g class="node api" data-id="create" tabindex="0" role="button" aria-label="Add engine: create a Spark engine">
+        <rect class="shape" x="590" y="309" width="220" height="52" rx="8"/>
+        <text class="t" x="700" y="332" text-anchor="middle">Add engine</text>
+        <text class="s" x="700" y="350" text-anchor="middle">POST /v3/spark_engines</text>
+      </g>
+      <g class="node logic" data-id="pick" tabindex="0" role="button" aria-label="Pick an engine">
+        <rect class="shape" x="220" y="429" width="240" height="52" rx="8"/>
+        <text class="t" x="340" y="452" text-anchor="middle">Pick an engine</text>
+        <text class="s" x="340" y="470" text-anchor="middle">running › starting › paused</text>
+      </g>
+      <g class="node decide" data-id="running" tabindex="0" role="button" aria-label="Decision: is the engine running?">
+        <polygon class="shape" points="340,520 450,570 340,620 230,570"/>
+        <text class="t" x="340" y="575" text-anchor="middle">Running?</text>
+      </g>
+      <g class="node api" data-id="resume" tabindex="0" role="button" aria-label="Resume and wait until running">
+        <rect class="shape" x="590" y="544" width="220" height="52" rx="8"/>
+        <text class="t" x="700" y="567" text-anchor="middle">Resume / wait</text>
+        <text class="s" x="700" y="585" text-anchor="middle">POST …/resume · poll GET</text>
+      </g>
+      <g class="node api" data-id="capacity" tabindex="0" role="button" aria-label="Check capacity">
+        <rect class="shape" x="220" y="674" width="240" height="52" rx="8"/>
+        <text class="t" x="340" y="697" text-anchor="middle">Check capacity</text>
+        <text class="s" x="340" y="715" text-anchor="middle">GET …/{engine}/capacities</text>
+      </g>
+      <g class="node decide" data-id="fits" tabindex="0" role="button" aria-label="Decision: capacity available?">
+        <polygon class="shape" points="340,770 450,820 340,870 230,820"/>
+        <text class="t" x="340" y="825" text-anchor="middle">Capacity available?</text>
+      </g>
+      <g class="node api" data-id="grow" tabindex="0" role="button" aria-label="Increase capacity">
+        <rect class="shape" x="25" y="794" width="170" height="52" rx="8"/>
+        <text class="t" x="110" y="817" text-anchor="middle">Increase capacity</text>
+        <text class="s" x="110" y="835" text-anchor="middle">PATCH / POST capacities</text>
+      </g>
+      <g class="node api" data-id="submit" tabindex="0" role="button" aria-label="Submit application">
+        <rect class="shape" x="220" y="934" width="240" height="52" rx="8"/>
+        <text class="t" x="340" y="957" text-anchor="middle">Submit application</text>
+        <text class="s" x="340" y="975" text-anchor="middle">POST …/{engine}/applications</text>
+      </g>
+      <g class="node api" data-id="monitor" tabindex="0" role="button" aria-label="Monitor the application">
+        <rect class="shape" x="220" y="1034" width="240" height="52" rx="8"/>
+        <text class="t" x="340" y="1057" text-anchor="middle">Monitor application</text>
+        <text class="s" x="340" y="1075" text-anchor="middle">GET …/applications/{app}</text>
+      </g>
+      <g class="node api" data-id="pause" tabindex="0" role="button" aria-label="Pause the idle engine">
+        <rect class="shape" x="220" y="1134" width="240" height="52" rx="26"/>
+        <text class="t" x="340" y="1157" text-anchor="middle">Pause idle engine</text>
+        <text class="s" x="340" y="1175" text-anchor="middle">POST …/{engine}/pause</text>
+      </g>
+    </svg>
+  </div>
+
+  <section class="headers" aria-labelledby="h-common">
+    <h2 id="h-common">Every call to watsonx.data carries these</h2>
+    <p>The base URL is the instance's region endpoint. <code>AuthInstanceId</code> is the instance CRN, shown on the instance's details page in IBM Cloud.</p>
+    <pre>BASE=https://eu-gb.lakehouse.cloud.ibm.com/lakehouse/api
+-H "Authorization: Bearer $TOKEN"
+-H "AuthInstanceId: crn:v1:bluemix:public:lakehouse:eu-gb:a/&lt;account&gt;:&lt;instance&gt;::"
+-H "Content-Type: application/json"     # on POST / PATCH</pre>
+  </section>
+</main>
+
+<dialog id="dlg" aria-labelledby="dlg-title">
+  <div class="dlg" id="dlg-body"></div>
+</dialog>
+
+<script>
+const H = '-H "Authorization: Bearer $TOKEN" -H "AuthInstanceId: $CRN"';
+const HJ = H + ' \\\n  -H "Content-Type: application/json"';
+
+const STEPS = {
+  request: {
+    kind: "logic", title: "Job request",
+    what: "The wrapper receives the job: a name, the code (a .py file in object storage, or inline code), arguments and Spark conf. Before anything else it works out how much the job will ask for, so it can choose a capacity that fits.",
+    code: { label: "How the size is worked out (Python)", body:
+`DEFAULTS = dict(driver_cores=1, driver_mem_gb=4, executor_cores=1, executor_mem_gb=4, executors=1)
+
+def job_request(conf):
+    n = int(conf.get("spark.executor.instances", 1))
+    cores = int(conf.get("spark.driver.cores", 1)) + n * int(conf.get("spark.executor.cores", 1))
+    mem = gb(conf.get("spark.driver.memory", "4g")) + n * gb(conf.get("spark.executor.memory", "4g"))
+    return cores, mem          # e.g. 1 + 2×2 = 5 cores, 4 + 2×8 = 20 GB` },
+    request: { label: "Example input to the wrapper", body:
+`{
+  "name": "etl-daily",
+  "application": "s3a://my-code-bucket/jobs/etl_daily.py",
+  "arguments": ["--date", "2026-12-09"],
+  "conf": {
+    "spark.driver.cores": "1",   "spark.driver.memory": "4g",
+    "spark.executor.instances": "2",
+    "spark.executor.cores": "2", "spark.executor.memory": "8g"
+  }
+}` },
+    notes: ["When the job does not set sizes, the wrapper assumes 1 core / 4 GB for the driver and for each executor. watsonx.data does not publish its own defaults."]
+  },
+
+  token: {
+    kind: "api", title: "Get IAM token",
+    what: "Exchange the IBM Cloud API key for a bearer token. Every watsonx.data call below sends it.",
+    method: "POST", path: "https://iam.cloud.ibm.com/identity/token",
+    request: { label: "Request", body:
+`curl -X POST https://iam.cloud.ibm.com/identity/token \\
+  -H "Content-Type: application/x-www-form-urlencoded" \\
+  -d "grant_type=urn:ibm:params:oauth:grant-type:apikey" \\
+  --data-urlencode "apikey=$IBM_API_KEY"` },
+    response: { label: "Example response (abridged)", body:
+`{
+  "access_token": "eyJraWQiOi…",
+  "token_type": "Bearer",
+  "expires_in": 3600,
+  "expiration": 1796805900
+}` },
+    notes: ["Tokens last about an hour. Cache the token and fetch a new one a couple of minutes before <code>expiration</code>, instead of calling IAM for every request.",
+            "Keep the API key in a secret store or environment variable, never in the job's Spark conf logs or in source control."]
+  },
+
+  list: {
+    kind: "api", title: "Check engines",
+    what: "List the Spark engines on the instance with their status. This is what the wrapper decides from.",
+    method: "GET", path: "/v3/spark_engines",
+    request: { label: "Request", body: `curl "$BASE/v3/spark_engines" ${H}` },
+    response: { label: "Example response (abridged)", body:
+`{
+  "spark_engines": [
+    {
+      "id": "spark670",
+      "display_name": "etl-auto-1208-1600",
+      "status": "paused",
+      "origin": "native",
+      "configuration": {
+        "default_version": "3.5",
+        "engine_home": { "storage_name": "my-home-bucket" }
+      }
+    }
+  ]
+}` },
+    notes: ["Status values seen: <code>running</code>, <code>paused</code>, <code>provisioning</code>, <code>starting</code>, <code>resuming</code>, <code>failed</code>, <code>deleting</code>.",
+            "To keep the wrapper to your own engines, filter on a tag you set when creating them (for example <code>tags: [\"submit-wrapper\"]</code>)."]
+  },
+
+  available: {
+    kind: "decide", title: "Engine available?",
+    what: "An engine is usable if it exists and is not failed or being deleted. A paused or starting engine still counts: resuming it is quicker and cheaper than creating a new one.",
+    code: { label: "Rule (Python)", body:
+`RUNNING  = {"running", "active"}
+STARTING = {"provisioning", "pending", "starting", "resuming", "creating", "updating"}
+PAUSED   = {"paused"}
+UNUSABLE = {"failed", "error", "deleting", "deleted"}
+
+usable = [e for e in engines if e["status"].lower() not in UNUSABLE]
+if not usable:
+    goto("Add engine")
+else:
+    goto("Pick an engine")` },
+    notes: ["<b>Yes</b> → Pick an engine. <b>No</b> → Add engine."]
+  },
+
+  create: {
+    kind: "api", title: "Add engine",
+    what: "Create a new Spark engine. Reached when there is no usable engine, or from Increase capacity when the existing engines can't grow any further (connector A). The new engine is then polled until it is running.",
+    method: "POST", path: "/v3/spark_engines",
+    request: { label: "Request", body:
+`curl -X POST "$BASE/v3/spark_engines" ${HJ} \\
+  -d '{
+    "origin": "native",
+    "display_name": "etl-auto-1209-0945",
+    "description": "Created by the submit wrapper",
+    "tags": ["submit-wrapper"],
+    "configuration": {
+      "default_version": "3.5",
+      "engine_home": { "storage_name": "my-home-bucket" }
+    }
+  }'` },
+    response: { label: "Example response (abridged)", body:
+`{
+  "id": "spark670",
+  "display_name": "etl-auto-1209-0945",
+  "status": "provisioning"
+}` },
+    warn: "<code>engine_home.storage_name</code> must be the <b>bucket name</b> (<code>connection.name</code> in <code>GET /v3/storage_registrations</code>), not the storage's display name. With the display name, creation fails with 400 <code>SPARK1314</code> (\"the provisioning request was rejected as invalid\") or 500 <code>SPARK1902</code>.",
+    notes: ["Find the bucket: <code>GET /v3/storage_registrations</code> → pick an active registration → use its <code>connection.name</code>.",
+            "Any capacity in the create request is ignored. The engine starts with a default on-demand capacity (on our test instance: <code>mx2.16x128</code>, limit 8 cores / 32 GB). Change it afterwards with <code>PATCH …/capacities/{id}</code>.",
+            "Provisioning takes several minutes. Continue at Resume / wait, which polls until the engine is running.",
+            "No catalogs need to be associated: the job can reach its catalogs through Spark conf."]
+  },
+
+  pick: {
+    kind: "logic", title: "Pick an engine",
+    what: "Prefer an engine that is already running, choosing at random when there are several so jobs spread across them. Otherwise take one that is already starting, and only then resume a paused one.",
+    code: { label: "Rule (Python)", body:
+`import random
+
+for states in (RUNNING, STARTING, PAUSED):
+    found = [e for e in usable if e["status"].lower() in states]
+    if found:
+        engine = random.choice(found)
+        break` },
+    notes: ["Random choice is the simplest spread. A wrapper could instead pick the engine with the most free capacity, using the same reads as Check capacity."]
+  },
+
+  running: {
+    kind: "decide", title: "Running?",
+    what: "Read the engine's status again just before submitting. A list taken a while ago may be stale: the engine may have been paused since.",
+    method: "GET", path: "/v3/spark_engines/{engine_id}",
+    request: { label: "Request", body: `curl "$BASE/v3/spark_engines/spark670" ${H}` },
+    response: { label: "Example response (abridged)", body:
+`{
+  "id": "spark670",
+  "status": "paused",
+  "configuration": {
+    "default_capacity": {
+      "id": "2be5aef0-…",
+      "type": "ondemand",
+      "status": "paused",
+      "ondemand_details": {
+        "flavor": "mx2.16x128",
+        "resource_limit": { "cores": "8", "memory": "32" }
+      }
+    }
+  }
+}` },
+    warn: "Submitting to a paused engine fails with a bare <b>409 Conflict</b> and no explanation in the body. Always check the status first.",
+    notes: ["<b>Yes</b> (<code>running</code>) → Check capacity. <b>No</b> (paused or starting) → Resume / wait."]
+  },
+
+  resume: {
+    kind: "api", title: "Resume / wait until running",
+    what: "If the engine is paused, resume it. Then poll its status every 10 seconds until it is running. Engines that are starting, and engines just created, only need the polling.",
+    method: "POST", path: "/v3/spark_engines/{engine_id}/resume",
+    request: { label: "Request", body:
+`# only when status is "paused"
+curl -X POST "$BASE/v3/spark_engines/spark670/resume" ${HJ} -d '{}'
+
+# then poll until "running"
+curl "$BASE/v3/spark_engines/spark670" ${H}` },
+    code: { label: "Polling loop (Python)", body:
+`deadline = time.monotonic() + 30 * 60
+while True:
+    status = get_engine(eid)["status"].lower()
+    if status in RUNNING:
+        break
+    if status in {"failed", "error", "deleting", "deleted"}:
+        raise RuntimeError(f"engine {eid} is {status} – job not submitted")
+    if time.monotonic() > deadline:
+        raise TimeoutError(f"engine {eid} still {status} after 30 minutes")
+    time.sleep(10)` },
+    notes: ["Resuming typically takes a few minutes. Tell the caller the job is waiting for its engine, so a slow start is not mistaken for a hang.",
+            "Statuses passed through while waiting: <code>resuming</code> or <code>provisioning</code>, then <code>running</code>."]
+  },
+
+  capacity: {
+    kind: "api", title: "Check capacity",
+    what: "Read the engine's capacities: a default on-demand capacity, plus any dedicated capacities added to it. For a dedicated capacity, also add up what the jobs already running on it asked for.",
+    method: "GET", path: "/v3/spark_engines/{engine_id}/capacities",
+    request: { label: "Requests", body:
+`curl "$BASE/v3/spark_engines/spark670/capacities" ${H}
+
+# jobs already using a dedicated capacity
+curl "$BASE/v3/spark_engines/spark670/applications" ${H}
+curl "$BASE/v3/spark_engines/spark670/applications/{app_id}" ${H}   # conf + capacity.id
+
+# usage as watsonx.data reports it (optional)
+curl "$BASE/v3/spark_engines/spark670/metrics" ${H}` },
+    response: { label: "Example response (abridged)", body:
+`{
+  "capacities": [
+    {
+      "id": "2be5aef0-…", "type": "ondemand", "name": "Ondemand Capacity",
+      "status": "active", "is_default": true,
+      "ondemand_details": {
+        "flavor": "mx2.16x128",
+        "resource_limit": { "cores": "8", "memory": "32" }
+      }
+    },
+    {
+      "id": "7c1d…", "type": "dedicated", "name": "etl-dedicated", "status": "active",
+      "dedicated_details": { "flavor": "bx2.16x64", "min_nodes": 1, "max_nodes": 2 }
+    }
+  ]
+}` },
+    notes: ["Dedicated size = <code>max_nodes</code> × the flavour's shape: <code>bx2.16x64</code> is 16 vCPU / 64 GB per node, so 2 nodes give 32 cores / 128 GB.",
+            "Used = the sum of driver + executors of applications on that capacity in an active state: accepted, submitted, waiting, pending, starting, running or queued."]
+  },
+
+  fits: {
+    kind: "decide", title: "Capacity available?",
+    what: "Try dedicated capacity first (already paid for), then fall back to on-demand within its limit. If neither can take the job, make room before submitting.",
+    code: { label: "Rule (Python)", body:
+`need_cores, need_gb = job_request(conf)
+
+for cap in dedicated_capacities:                # status "active"
+    free_cores = size_cores(cap) - used_cores(cap)
+    free_gb    = size_gb(cap)    - used_gb(cap)
+    if need_cores <= free_cores and need_gb <= free_gb:
+        return cap                              # Yes: dedicated
+
+od = ondemand_capacity
+if od and need_cores <= od_limit_cores(od) and need_gb <= od_limit_gb(od):
+    return od                                   # Yes: on-demand
+
+goto("Increase capacity")                       # No` },
+    notes: ["<b>Yes</b> → Submit application, with the chosen capacity's id. <b>No</b> → Increase capacity."]
+  },
+
+  grow: {
+    kind: "api", title: "Increase capacity",
+    what: "Make room for the job: raise the engine's on-demand limit, or add a dedicated capacity. Then check capacity again. If neither is possible (quota or budget reached), add another engine instead (connector A).",
+    method: "PATCH", path: "/v3/spark_engines/{engine_id}/capacities/{capacity_id}",
+    request: { label: "Requests", body:
+`# raise the on-demand limit
+curl -X PATCH "$BASE/v3/spark_engines/spark670/capacities/2be5aef0-…" ${HJ} \\
+  -d '{ "ondemand_details": { "resource_limit": { "cores": "16", "memory": "64G" } } }'
+
+# or add a dedicated capacity
+curl -X POST "$BASE/v3/spark_engines/spark670/capacities" ${HJ} \\
+  -d '{
+    "type": "dedicated",
+    "name": "etl-dedicated",
+    "dedicated_details": { "flavor": "bx2.16x64", "min_nodes": 1, "max_nodes": 2 }
+  }'` },
+    warn: "In the PATCH, <code>memory</code> needs a unit (<code>\"64G\"</code>), and both values are strings. Send only the fields that change: leave out <code>flavor</code> when it stays the same.",
+    notes: ["Dedicated nodes take minutes to come up. If they are not ready within watsonx.data's wait period (about 5 minutes), a job sent to them fails with \"sufficient resources were not available within the configured wait period\". See Monitor application for the fallback.",
+            "Set a ceiling in the wrapper (for example a maximum on-demand limit per engine). Past it, add an engine rather than growing one without bound."]
+  },
+
+  submit: {
+    kind: "api", title: "Submit application",
+    what: "Submit the job to the engine, naming the chosen capacity at the top level of the request.",
+    method: "POST", path: "/v3/spark_engines/{engine_id}/applications",
+    request: { label: "Request", body:
+`curl -X POST "$BASE/v3/spark_engines/spark670/applications" ${HJ} \\
+  -d '{
+    "application_details": {
+      "name": "etl-daily-1209-0945",
+      "application": "s3a://my-code-bucket/jobs/etl_daily.py",
+      "arguments": ["--date", "2026-12-09"],
+      "conf": {
+        "spark.app.name": "etl-daily-1209-0945",
+        "spark.driver.cores": "1",   "spark.driver.memory": "4g",
+        "spark.executor.instances": "2",
+        "spark.executor.cores": "2", "spark.executor.memory": "8g"
+      }
+    },
+    "capacity": { "id": "2be5aef0-…" }
+  }'` },
+    response: { label: "Example response (abridged)", body:
+`{
+  "id": "a1b2c3d4-…",
+  "state": "accepted"
+}` },
+    warn: "Application names must be unique on the instance and at most 32 characters. Add a timestamp, as in <code>etl-daily-1209-0945</code>.",
+    notes: ["409 Conflict with no reason almost always means the engine is not running. Go back to Running?.",
+            "Leaving out <code>capacity</code> runs the job on the engine's default capacity."]
+  },
+
+  monitor: {
+    kind: "api", title: "Monitor application",
+    what: "Poll the application until it finishes. Report its state to the caller.",
+    method: "GET", path: "/v3/spark_engines/{engine_id}/applications/{app_id}",
+    request: { label: "Requests", body:
+`curl "$BASE/v3/spark_engines/spark670/applications/a1b2c3d4-…" ${H}
+
+# stop it
+curl -X DELETE "$BASE/v3/spark_engines/spark670/applications/a1b2c3d4-…" ${H}` },
+    response: { label: "Example response (abridged)", body:
+`{
+  "id": "a1b2c3d4-…",
+  "state": "failed",
+  "capacity": { "id": "7c1d…" },
+  "start_time": "2026-12-09T09:45:12Z",
+  "end_time": "2026-12-09T09:50:40Z",
+  "state_details": [
+    { "type": "server_error",
+      "message": "… sufficient resources were not available within the configured wait period …" }
+  ]
+}` },
+    notes: ["States: <code>accepted</code> → <code>running</code> → <code>finished</code>, <code>failed</code> or <code>stopped</code>.",
+            "<b>Fallback:</b> if a job sent to a <i>dedicated</i> capacity fails with the \"not available within the configured wait period\" message above, resubmit it once on the on-demand capacity, with a new unique name.",
+            "Each submission's <code>end_time</code> also feeds the idle timer of Pause idle engine."]
+  },
+
+  pause: {
+    kind: "api", title: "Pause idle engine",
+    what: "A background check that runs separately from submissions, every minute. A running engine with no active application and no running Spark lab for 30 minutes is paused. Pausing keeps the engine and its settings, so the next submission resumes it instead of creating a new one.",
+    method: "POST", path: "/v3/spark_engines/{engine_id}/pause",
+    request: { label: "Requests", body:
+`# every 60 s, for each running engine
+curl "$BASE/v3/spark_engines/spark670/applications" ${H}
+curl "$BASE/v3/spark_engines/spark670/clusters" ${H}       # Spark labs
+
+# idle for 30 minutes → pause
+curl -X POST "$BASE/v3/spark_engines/spark670/pause" ${HJ} -d '{}'` },
+    code: { label: "Idle rule (Python)", body:
+`busy = any(a["state"] in ACTIVE_STATES for a in apps) or any(l["state"] in LAB_ACTIVE for l in labs)
+if busy:
+    idle_from.pop(eid, None)
+else:
+    seen  = idle_from.setdefault(eid, now)          # first time this checker saw it idle
+    since = max(seen, last_end_time(apps) or 0)     # or when its last job ended, if later
+    if now - since >= 30 * 60:
+        pause(eid)` },
+    notes: ["Run this check in one long-lived process (a service or scheduled job), not inside each submit call.",
+            "Clear an engine's idle timer as soon as a job is about to go to it, so it is not paused between the capacity check and the submit.",
+            "Make the 30 minutes configurable. 0 turns automatic pausing off."]
+  }
+};
+
+const ORDER = ["request", "token", "list", "available", "create", "pick", "running", "resume", "capacity", "fits", "grow", "submit", "monitor", "pause"];
+const KIND_LABEL = { api: "API call", logic: "Wrapper logic", decide: "Decision" };
+const dlg = document.getElementById("dlg");
+const body = document.getElementById("dlg-body");
+let lastFocus = null;
+
+const esc = s => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+function block(b, i) {
+  return `<div class="sec"><h3><span>${b.label}</span><button class="copy" type="button" data-copy="${i}">Copy</button></h3>
+          <pre><code id="blk-${i}">${esc(b.body)}</code></pre></div>`;
+}
+
+function render(id) {
+  const s = STEPS[id];
+  const i = ORDER.indexOf(id);
+  const blocks = [s.request, s.code, s.response].filter(Boolean);
+  body.innerHTML = `
+    <div class="dlg-head">
+      <div><span class="kind ${s.kind}">${KIND_LABEL[s.kind]}</span><h2 id="dlg-title">${s.title}</h2></div>
+      <button class="x" type="button" aria-label="Close" data-close>×</button>
+    </div>
+    <p>${s.what}</p>
+    ${s.method ? `<div class="sec"><h3><span>Endpoint</span></h3><div class="endpoint"><span class="method">${s.method}</span><span>${esc(s.path)}</span></div></div>` : ""}
+    ${blocks.map(block).join("")}
+    ${s.warn ? `<div class="warn">${s.warn}</div>` : ""}
+    ${s.notes ? `<div class="sec"><h3><span>Notes</span></h3><ul class="notes">${s.notes.map(n => `<li>${n}</li>`).join("")}</ul></div>` : ""}
+    <div class="step-nav">
+      <button type="button" data-go="${ORDER[i - 1] || ""}" ${i === 0 ? "disabled" : ""}>← ${i > 0 ? STEPS[ORDER[i - 1]].title : "Previous"}</button>
+      <button type="button" data-go="${ORDER[i + 1] || ""}" ${i === ORDER.length - 1 ? "disabled" : ""}>${i < ORDER.length - 1 ? STEPS[ORDER[i + 1]].title : "Next"} →</button>
+    </div>`;
+  body._blocks = blocks;
+  dlg.scrollTop = 0;
+}
+
+function open(id) {
+  lastFocus = document.activeElement;
+  render(id);
+  if (!dlg.open) dlg.showModal();
+}
+
+document.querySelectorAll(".node").forEach(n => {
+  n.addEventListener("click", () => open(n.dataset.id));
+  n.addEventListener("keydown", e => {
+    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(n.dataset.id); }
+  });
+});
+
+body.addEventListener("click", async e => {
+  const t = e.target.closest("button");
+  if (!t) return;
+  if (t.hasAttribute("data-close")) { dlg.close(); return; }
+  if (t.dataset.go) { render(t.dataset.go); body.querySelector(`[data-go]`)?.focus(); return; }
+  if (t.dataset.copy !== undefined) {
+    const text = body._blocks[+t.dataset.copy].body;
+    try { await navigator.clipboard.writeText(text); t.textContent = "Copied"; }
+    catch {
+      const r = document.createRange(); r.selectNodeContents(document.getElementById(`blk-${t.dataset.copy}`));
+      const sel = getSelection(); sel.removeAllRanges(); sel.addRange(r);
+      t.textContent = "Selected – press ⌘C / Ctrl+C";
+    }
+    setTimeout(() => { t.textContent = "Copy"; }, 2200);
+  }
+});
+
+dlg.addEventListener("click", e => { if (e.target === dlg) dlg.close(); });
+dlg.addEventListener("close", () => lastFocus?.focus?.());
+</script>
+</body>
+</html>
