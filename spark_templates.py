@@ -215,9 +215,13 @@ catalog = next(c for c in spark.conf.get("spark.wxd.catalog", "").split(",") if 
 
 # Expose each TPC-DS table under its plain name, so the queries stay standard
 # (views are lazy: nothing is read until a query uses the table).
-for t in [r.tableName for r in spark.sql(f"SHOW TABLES IN {{catalog}}.{{SCHEMA}}").collect()]:
+tables = [r.tableName for r in spark.sql(f"SHOW TABLES IN {{catalog}}.{{SCHEMA}}").collect()]
+if not tables:  # otherwise plain names fall through to Spark's default database and fail obscurely
+    raise SystemExit(f"No tables in {{catalog}}.{{SCHEMA}} – load the TPC-DS data into this catalog "
+                     f"or change SCHEMA at the top of this code.")
+for t in tables:
     spark.table(f"{{catalog}}.{{SCHEMA}}.{{t}}").createOrReplaceTempView(t)
-print(f"Using {{catalog}}.{{SCHEMA}}")
+print(f"Using {{catalog}}.{{SCHEMA}} ({{len(tables)}} tables)")
 '''
 
 
